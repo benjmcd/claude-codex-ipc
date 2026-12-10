@@ -604,7 +604,7 @@ case "$name" in
         ;;
       unknown) printf '%s\n' '{"ok":false,"error":"router-contract-changed"}'; exit 1 ;;
       malformed) printf '%s\n' '{malformed'; exit 1 ;;
-      queue-*)
+      queue-*|steer-*)
         # --deliver queue never runs the router client; this records it if it ever does.
         printf 'client invoked: %s\n' "$ROUTER_CASE" >> "$TOOL_LOG.client"
         printf '%s\n' '{"ok":false,"error":"queue-case-client"}'; exit 1 ;;
@@ -651,6 +651,10 @@ case "$name" in
         printf '%s\n' '{"ok":false,"dbThread":{"exists":true,"readOnlyOpenOk":true,"thread":{"exists":false}}}'
         exit 1
         ;;
+      steer-*)
+        # --steer-if-gpt cases: a --summary document pointing at a fixture rollout page.
+        printf '%s\n' "${STEER_INSPECT_JSON:-}"
+        ;;
       *)
         printf '{"ok":true,"dbThread":{"exists":true,"readOnlyOpenOk":true,"thread":{"exists":true,"id":"%s","archived":0,"model":"synthetic-model","threadSource":"user"}},"targetClassification":{"kind":"root","parentThreadId":null,"reasons":["thread-source-root"],"warnings":[]}}\n' "$target"
         ;;
@@ -680,7 +684,7 @@ if [[ "${script##*/}" == "codex_ipc_host_policy.ps1" ]]; then
     routerless-unversioned) echo '{"schemaVersion":1,"ok":true,"purpose":"send","configuration":{"valid":true,"autoload":{"value":"codex-uri","source":"environment"},"intendedHost":{"kind":"package","executable":null,"source":"default"}},"inventory":{"complete":true,"guiHosts":[{"matchesIntended":true}],"appServers":[]},"sendEligible":true,"sendReasons":[],"activationEligible":false,"activationReasons":["not-checked"],"intendedHostVersion":null,"routerExpected":false}' ;;
     router-malformed-expectation) echo '{"schemaVersion":1,"ok":true,"purpose":"send","configuration":{"valid":true,"autoload":{"value":"codex-uri","source":"environment"},"intendedHost":{"kind":"package","executable":null,"source":"default"}},"inventory":{"complete":true,"guiHosts":[{"matchesIntended":true}],"appServers":[]},"sendEligible":true,"sendReasons":[],"activationEligible":false,"activationReasons":["not-checked"],"intendedHostVersion":"26.1117.4957.0","routerExpected":"no"}' ;;
     router-expected-host) echo '{"schemaVersion":1,"ok":true,"purpose":"send","configuration":{"valid":true,"autoload":{"value":"codex-uri","source":"environment"},"intendedHost":{"kind":"package","executable":null,"source":"default"}},"inventory":{"complete":true,"guiHosts":[{"matchesIntended":true}],"appServers":[]},"sendEligible":true,"sendReasons":[],"activationEligible":false,"activationReasons":["not-checked"],"intendedHostVersion":"26.1111.9664.0","routerExpected":true}' ;;
-    queue-*) printf '%s\n' "${QUEUE_POLICY_JSON:-}" ;;
+    queue-*|steer-*) printf '%s\n' "${QUEUE_POLICY_JSON:-}" ;;
     *)
       echo '{"schemaVersion":1,"ok":true,"purpose":"send","configuration":{"valid":true,"autoload":{"value":"codex-uri","source":"environment"},"intendedHost":{"kind":"package","executable":null,"source":"default"}},"inventory":{"complete":true,"guiHosts":[{"matchesIntended":true}],"appServers":[]},"sendEligible":true,"sendReasons":[],"activationEligible":false,"activationReasons":["not-checked"]}'
       ;;
@@ -1306,6 +1310,259 @@ else
   printf '%s\n' "$_manual_out" | grep '^WAIT:'
 fi
 unset _manual_out
+
+echo "== 3e. --steer-if-gpt: the opt-in GPT gate and the marked queue line =="
+# Route (a)'s toolkit side. The inspector stub returns a --summary document that points at a
+# fixture rollout page; the REAL gate (codex_ipc_steer.mjs) reads that page, and the REAL queue
+# helper runs the fake runtime. Every refusal must queue exactly today's unmarked line with the
+# unmarked envelope; only an eligible gate marks the line, the task file and the WAIT line.
+STEER_DIR="$TMP/steer-pages"
+mkdir -p "$STEER_DIR" || fatal "could not create the steer page directory"
+STEER_T="019b0000-0000-7000-8000-0000000000aa"
+# steer_page <name> <variant>: writes one fixture page and prints its native path.
+steer_page(){
+  "$NODE_BIN" -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const [dir, name, variant, thread, turn] = process.argv.slice(1);
+const ev = (type, extra = {}) => ({ type: "event_msg", payload: { type, ...extra } });
+const metaPayload = { id: thread };
+if (variant !== "meta-no-provider") metaPayload.model_provider = variant === "meta-ollama" ? "ollama" : "openai";
+const turnModel = { "turn-qwen": "qwen3.8:27b", "turn-review": "codex-auto-review", "turn-model-null": null }[variant];
+const records = [
+  { type: "session_meta", payload: metaPayload },
+  ev("task_started", { turn_id: turn }),
+  { type: "turn_context", payload: { turn_id: turn, model: turnModel === undefined ? "gpt-6.2-sol" : turnModel } },
+  ev("user_message", { turn_id: turn, message: "the running turn" }),
+  ev("agent_message", { turn_id: turn, phase: "commentary", message: "working" }),
+];
+if (variant === "turn-closed") records.push(ev("task_complete", { turn_id: turn, last_agent_message: "over" }));
+if (variant === "context-other-turn") {
+  records.push({ type: "turn_context", payload: { turn_id: "019b0000-0000-7000-8000-0000000000cc", model: "gpt-6.2-sol" } });
+}
+let text = records.map((item) => JSON.stringify(item)).join("\n") + "\n";
+if (variant === "partial") text += JSON.stringify(ev("agent_message", { message: "half" })).slice(0, 20);
+const file = path.join(dir, name + (variant === "archived" ? ".jsonl.zst" : ".jsonl"));
+fs.writeFileSync(file, text);
+process.stdout.write(file);
+' "$(native_path "$STEER_DIR")" "$1" "$2" "$THREAD" "$STEER_T"
+}
+# steer_inspect <page> <db-model> <db-provider|null> <turnActivity> <kind> [authority]
+steer_inspect(){
+  "$NODE_BIN" -e '
+const [page, model, provider, activity, kind, authority, thread] = process.argv.slice(1);
+const doc = {
+  ok: true, mode: "session-inspect", threadId: thread,
+  targetClassification: { kind, parentThreadId: null, reasons: ["thread-source-root"],
+    warnings: kind === "legacy-root-assumed" ? ["legacy-null-source"] : [] },
+  dbThread: { exists: true, readOnlyOpenOk: true, thread: { exists: true, id: thread,
+    rolloutPath: page, archived: 0, model, modelProvider: provider === "null" ? null : provider,
+    threadSource: kind === "legacy-root-assumed" ? null : "user" } },
+  rollout: { sessionsRoot: require("node:path").dirname(page),
+    primary: { parsedOk: true, path: page },
+    selection: { status: "found", reason: null, authority, path: page, candidateCount: 1, aliasCount: 0 } },
+  activitySignals: { turnActivity: activity },
+};
+process.stdout.write(JSON.stringify(doc));
+' "$1" "$2" "$3" "$4" "$5" "${6:-db.rollout_path}" "$THREAD"
+}
+steer_task_file(){ find "$QUEUE_CASE_ROOT/ipc" -name '*.task.md' -type f | head -n 1; }
+steer_dispatch(){ basename "$(steer_task_file)" .task.md; }
+steer_task_win(){
+  local file; file="$(steer_task_file)"
+  if [[ $QUEUE_WINDOWS -eq 1 ]]; then cygpath -m "$file"; else printf '%s\n' "$file"; fi
+}
+# The runtime's one logged --message value.
+steer_queued_text(){
+  "$NODE_BIN" -e '
+const fs = require("node:fs");
+const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
+if (lines.length !== 1) process.exit(1);
+const { args } = JSON.parse(lines[0]);
+process.stdout.write(args[args.indexOf("--message") + 1]);
+' "$QUEUE_RUNTIME_LOG_NATIVE"
+}
+# A task file with its run-specific dispatch id and generation stamp normalized, for comparison.
+steer_normalized_task(){
+  sed -E -e 's/[0-9]{9,}-[0-9]+-[0-9a-f]{16}/<DISPATCH>/g' -e 's/queue-case-[0-9]+/queue-case-N/g' \
+    -e 's/^Generated: .* on branch /Generated: <STAMP> on branch /' "$1"
+}
+
+QUEUE_POLICY="$(queue_policy resolved "$QUEUE_RUNTIME_NATIVE")"
+STEER_GOOD_PAGE="$(steer_page eligible gpt)" || fatal "could not write the eligible steer page"
+
+# The unmarked reference: the same eligible GPT target WITHOUT the flag. The gate never runs.
+QUEUE_FLAGS=()
+run_queue_case steer-reference success 0 \
+  "RESULT: queued -- reason=runtime-accepted -- confirmation=pending -- queueId=$QUEUE_QID" \
+  "without --steer-if-gpt an open GPT turn still gets today's unmarked queue line" \
+  STEER_INSPECT_JSON="$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai open root)"
+STEER_REFERENCE_TASK="$TMP/steer-reference.task.md"
+cp "$(steer_task_file)" "$STEER_REFERENCE_TASK" || fatal "could not keep the reference task file"
+if [[ "$(steer_queued_text)" == "read \"$(steer_task_win)\" and proceed" ]] \
+  && ! queue_out_has "STEER" && ! printf '%s\n' "$QUEUE_OUT" | grep '^WAIT:' | grep -Fq -- "--steer-" \
+  && ! grep -Fq "IPC-REPLY" "$(steer_task_file)"; then
+  ok "the default queue route prints no STEER line, no steer WAIT arguments and no reply marker"
+else
+  no "the default queue route changed with a GPT target"
+  printf '%s\n' "$QUEUE_OUT" | sed -n '1,30p'
+fi
+
+# steer_refused <scenario> <reason> <label> <inspect-json>: every refusal queues the unmarked line.
+steer_refused(){
+  local scenario="$1" reason="$2" label="$3" inspect="$4"
+  QUEUE_FLAGS=(--steer-if-gpt)
+  run_queue_case "$scenario" success 0 \
+    "RESULT: queued -- reason=runtime-accepted -- confirmation=pending -- queueId=$QUEUE_QID" \
+    "$label: still queued" STEER_INSPECT_JSON="$inspect"
+  QUEUE_FLAGS=()
+  if [[ "$(steer_queued_text)" == "read \"$(steer_task_win)\" and proceed" ]] \
+    && queue_out_has "STEER: not-eligible -- reason=$reason --" \
+    && ! printf '%s\n' "$QUEUE_OUT" | grep '^WAIT:' | grep -Fq -- "--steer-" \
+    && cmp -s <(steer_normalized_task "$(steer_task_file)") <(steer_normalized_task "$STEER_REFERENCE_TASK"); then
+    ok "$label: the unmarked line and envelope, with reason=$reason"
+  else
+    no "$label: refusal shape is wrong (expected reason=$reason)"
+    printf '%s\n' "$QUEUE_OUT" | sed -n '1,30p'
+    diff <(steer_normalized_task "$(steer_task_file)") <(steer_normalized_task "$STEER_REFERENCE_TASK") | sed -n '1,10p'
+  fi
+}
+steer_refused steer-turn-closed turn-not-open "a closed turn" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai closed root)"
+steer_refused steer-turn-ambiguous turn-activity-unknown "an ambiguous turn" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai ambiguous root)"
+steer_refused steer-legacy-root target-not-active-root "a legacy root (root status only assumed)" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai open legacy-root-assumed)"
+steer_refused steer-claude next-model-not-gpt "a Claude chat (the non-GPT path)" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" claude-opus-5-5 claude-max open root)"
+steer_refused steer-next-model next-model-not-gpt "an openai row whose next model is codex-auto-review" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" codex-auto-review openai open root)"
+steer_refused steer-gpt-on-ollama provider-not-openai "a gpt- name on another provider" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol ollama open root)"
+steer_refused steer-provider-unknown provider-unknown "no DB provider and no session provider" \
+  "$(steer_inspect "$(steer_page meta-none meta-no-provider)" gpt-6.2-sol null open root)"
+steer_refused steer-meta-ollama provider-not-openai "no DB provider and a non-openai session provider" \
+  "$(steer_inspect "$(steer_page meta-ollama meta-ollama)" gpt-6.2-sol null open root)"
+steer_refused steer-turn-qwen turn-model-not-gpt "a running turn on Qwen under openai" \
+  "$(steer_inspect "$(steer_page turn-qwen turn-qwen)" gpt-6.2-sol openai open root)"
+steer_refused steer-turn-review turn-model-not-gpt "a running codex-auto-review turn" \
+  "$(steer_inspect "$(steer_page turn-review turn-review)" gpt-6.2-sol openai open root)"
+steer_refused steer-turn-model-null turn-model-unknown "a running turn with a null model" \
+  "$(steer_inspect "$(steer_page turn-model-null turn-model-null)" gpt-6.2-sol openai open root)"
+steer_refused steer-page-closed open-turn-ambiguous "a page whose turn already closed (stale inspection)" \
+  "$(steer_inspect "$(steer_page turn-closed turn-closed)" gpt-6.2-sol openai open root)"
+steer_refused steer-context-other turn-context-mismatch "a latest turn_context of another turn" \
+  "$(steer_inspect "$(steer_page context-other context-other-turn)" gpt-6.2-sol openai open root)"
+steer_refused steer-page-partial rollout-incomplete "a page ending in a partial record" \
+  "$(steer_inspect "$(steer_page partial partial)" gpt-6.2-sol openai open root)"
+steer_refused steer-page-archived rollout-page-archived "an archived page" \
+  "$(steer_inspect "$(steer_page archived archived)" gpt-6.2-sol openai open root)"
+steer_refused steer-page-scan rollout-page-unproven "a page not designated by the DB" \
+  "$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai open root scan)"
+
+# Eligible: the marked line, the bound task file and the steer-aware WAIT line.
+QUEUE_FLAGS=(--steer-if-gpt)
+run_queue_case steer-eligible success 0 \
+  "RESULT: queued -- reason=runtime-accepted -- confirmation=pending -- queueId=$QUEUE_QID" \
+  "an open GPT root turn queues the marked line (RESULT unchanged)" \
+  STEER_INSPECT_JSON="$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai open root)"
+QUEUE_FLAGS=()
+_steer_dispatch="$(steer_dispatch)"
+_steer_text="[ipc-steer] $STEER_T read \"$(steer_task_win)\" and proceed"
+_steer_wait="$(printf '%s\n' "$QUEUE_OUT" | grep '^WAIT:')"
+if [[ "$(steer_queued_text)" == "$_steer_text" ]] && queue_out_has "STEER: marked -- turn=$STEER_T --"; then
+  ok "the queued text is exactly [ipc-steer] <T> read \"<task>\" and proceed"
+else
+  no "the marked queue text is wrong"
+  printf '%s\n' "$QUEUE_OUT" | sed -n '1,30p'
+fi
+if grep -Fxq "IPC-REPLY $_steer_dispatch" "$(steer_task_file)" && grep -Fq "## Steer delivery (ipc-steer)" "$(steer_task_file)" \
+  && ! grep -Fq "IPC-REPLY" <<< "$(steer_queued_text)" \
+  && cmp -s <(steer_normalized_task "$(steer_task_file)" | head -n "$(wc -l < "$STEER_REFERENCE_TASK")") \
+            <(steer_normalized_task "$STEER_REFERENCE_TASK"); then
+  ok "the task file carries the IPC-REPLY line after the unchanged envelope; the queued text does not"
+else
+  no "the marked task file is wrong"
+  sed -n '1,80p' "$(steer_task_file)"
+fi
+if grep -Fq -- "--steer-turn $STEER_T" <<< "$_steer_wait" && grep -Fq -- "--steer-offset " <<< "$_steer_wait" \
+  && grep -Fq -- "--steer-page-identity " <<< "$_steer_wait" && grep -Fq -- "--steer-text " <<< "$_steer_wait" \
+  && grep -Fq -- "--queue-id $QUEUE_QID" <<< "$_steer_wait"; then
+  ok "the WAIT line carries the pre-enqueue steer boundary and the queue id"
+else
+  no "the steer WAIT line is wrong"
+  printf '%s\n' "$_steer_wait"
+fi
+# The printed WAIT arguments parse in the real waiter, with the exact marked text and T.
+eval "_steer_args=(${_steer_wait#WAIT: })"
+if WAIT_MODULE="$(dirname "$WRAPPER")/codex_ipc_wait.mjs" STEER_EXPECT_TEXT="$_steer_text" STEER_EXPECT_TURN="$STEER_T" \
+  "$NODE_BIN" --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const { parseWaitArgs } = await import(pathToFileURL(process.env.WAIT_MODULE).href);
+const args = process.argv.slice(1);
+const { options } = parseWaitArgs(args.slice(args.indexOf("--thread")), {});
+const ok = options.steer && options.steer.text === process.env.STEER_EXPECT_TEXT &&
+  options.steer.turnId === process.env.STEER_EXPECT_TURN && Number.isSafeInteger(options.steer.boundaryOffset) &&
+  options.steer.boundaryOffset > 0 && options.rolloutPath;
+process.exit(ok ? 0 : 1);
+' -- "${_steer_args[@]}" 2>"$TMP/steer-wait-parse.err"; then
+  ok "the printed steer WAIT arguments parse in the waiter with the exact marked text"
+else
+  no "the printed steer WAIT arguments do not parse"
+  sed -n '1,10p' "$TMP/steer-wait-parse.err"
+fi
+unset _steer_dispatch _steer_text _steer_wait _steer_args
+
+# After the runtime ran with an unknown outcome, a marked dispatch prints only a steer-aware check.
+QUEUE_FLAGS=(--steer-if-gpt)
+run_queue_case steer-unknown garbage 1 \
+  "RESULT: failed-closed -- reason=queue-output-unrecognized -- confirmation=unknown" \
+  "a marked dispatch whose enqueue is unknown stays unknown" \
+  STEER_INSPECT_JSON="$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai open root)"
+QUEUE_FLAGS=()
+assert_queue_unknown "marked unknown enqueue"
+if printf '%s\n' "$QUEUE_OUT" | grep '^STEER-WAIT:' | grep -Fq -- "--steer-turn $STEER_T" \
+  && ! printf '%s\n' "$QUEUE_OUT" | grep '^STEER-WAIT:' | grep -Fq -- "--queue-id"; then
+  ok "an unknown marked enqueue offers only the steer-aware check, with no queue id and no resend"
+else
+  no "the unknown marked enqueue shape is wrong"
+  printf '%s\n' "$QUEUE_OUT" | sed -n '1,40p'
+fi
+
+# A refusal before the runtime ran keeps the marked envelope and offers the pickup, as today.
+QUEUE_FLAGS=(--steer-if-gpt)
+QUEUE_STORE=0
+run_queue_case steer-store-absent success 1 \
+  "RESULT: queue-unavailable -- reason=queue-store-absent -- confirmation=not-attempted" \
+  "a marked dispatch refused before the runtime ran is not-attempted" \
+  STEER_INSPECT_JSON="$(steer_inspect "$STEER_GOOD_PAGE" gpt-6.2-sol openai open root)"
+QUEUE_STORE=1
+QUEUE_FLAGS=()
+assert_queue_not_attempted "marked not-attempted"
+
+# Flag grammar: queue only, once, refused before any envelope or runtime.
+QUEUE_FLAGS=(--steer-if-gpt --steer-if-gpt)
+run_queue_case steer-flag-twice success 1 "ERROR: --steer-if-gpt may be supplied only once." \
+  "--steer-if-gpt may be supplied only once"
+QUEUE_FLAGS=()
+_steer_live="$(env PATH="$STUB_BIN:$PATH" REAL_NODE="$NODE_BIN" HOME="$TMP/steer-live/home" \
+  CODEX_IPC_ROOT="$TMP/steer-live/ipc" bash "$WRAPPER" --ipc "$THREAD" --deliver manual --steer-if-gpt -- x 2>&1)"
+_steer_default="$(env PATH="$STUB_BIN:$PATH" REAL_NODE="$NODE_BIN" HOME="$TMP/steer-live/home" \
+  CODEX_IPC_ROOT="$TMP/steer-live/ipc" bash "$WRAPPER" --ipc "$THREAD" --steer-if-gpt -- x 2>&1)"
+if printf '%s\n' "$_steer_live" | grep -Fqx "ERROR: --steer-if-gpt requires --deliver queue." \
+  && printf '%s\n' "$_steer_default" | grep -Fqx "ERROR: --steer-if-gpt requires --deliver queue." \
+  && [[ -z "$(find "$TMP/steer-live" -name '*.task.md' 2>/dev/null)" ]] && ! queue_runtime_ran; then
+  ok "--steer-if-gpt without --deliver queue is refused before any envelope or runtime"
+else
+  no "--steer-if-gpt accepted another delivery mode"
+  printf '%s\n%s\n' "$_steer_live" "$_steer_default" | sed -n '1,10p'
+fi
+unset _steer_live _steer_default STEER_REFERENCE_TASK STEER_GOOD_PAGE
+if [[ ! -s "$TOOL_LOG.client" ]] || ! grep -q 'client invoked: steer-' "$TOOL_LOG.client"; then
+  ok "no --steer-if-gpt case ran the router client"
+else
+  no "a --steer-if-gpt case ran the router client"
+fi
 
 echo "== 3d. queue helper: exact success-line parsing and bounded diagnostics =="
 if QUEUE_HELPER="$(dirname "$WRAPPER")/codex_ipc_queue.mjs" "$NODE_BIN" --input-type=module -e '
