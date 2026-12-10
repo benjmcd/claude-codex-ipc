@@ -2725,8 +2725,8 @@ await test("CLI: a polling queue wait on a package host skips the wake without r
 // --steer-*: the steer-aware waiter for a --steer-if-gpt dispatch (route (a)). Fixtures are
 // synthetic rollout pages: T is open at the pre-enqueue byte boundary, and the marked text then
 // arrives inside T (steered), as the first input of a new turn (queued fallback), or not at all.
-const steerTurn = "019b0000-0000-7000-8000-0000000000aa";
-const laterTurn = "019b0000-0000-7000-8000-0000000000bb";
+const steerTurn = "0f0f00a1-0000-4000-8000-0000000000a1";
+const laterTurn = "0f0f00b1-0000-4000-8000-0000000000b1";
 const steerTaskPath = `C:/handoff/${taskName}`;
 const steerText = `[ipc-steer] ${steerTurn} read "${steerTaskPath}" and proceed`;
 const replyLine = `IPC-REPLY ${dispatch}`;

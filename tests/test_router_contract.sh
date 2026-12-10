@@ -1318,7 +1318,7 @@ echo "== 3e. --steer-if-gpt: the opt-in GPT gate and the marked queue line =="
 # unmarked envelope; only an eligible gate marks the line, the task file and the WAIT line.
 STEER_DIR="$TMP/steer-pages"
 mkdir -p "$STEER_DIR" || fatal "could not create the steer page directory"
-STEER_T="019b0000-0000-7000-8000-0000000000aa"
+STEER_T="0f0f00a1-0000-4000-8000-0000000000a1"
 # steer_page <name> <variant>: writes one fixture page and prints its native path.
 steer_page(){
   "$NODE_BIN" -e '
@@ -1338,7 +1338,7 @@ const records = [
 ];
 if (variant === "turn-closed") records.push(ev("task_complete", { turn_id: turn, last_agent_message: "over" }));
 if (variant === "context-other-turn") {
-  records.push({ type: "turn_context", payload: { turn_id: "019b0000-0000-7000-8000-0000000000cc", model: "gpt-6.2-sol" } });
+  records.push({ type: "turn_context", payload: { turn_id: "0f0f00c1-0000-4000-8000-0000000000c1", model: "gpt-6.2-sol" } });
 }
 let text = records.map((item) => JSON.stringify(item)).join("\n") + "\n";
 if (variant === "partial") text += JSON.stringify(ev("agent_message", { message: "half" })).slice(0, 20);
