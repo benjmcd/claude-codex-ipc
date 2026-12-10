@@ -7,6 +7,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   assessRolloutPageSupersession,
+  classifyReplyMarker,
+  correlateSteerDelivery,
   createDispatchCorrelator,
   DEFAULT_MAX_RECORD_BYTES,
   inspectRolloutNoGrowth,
@@ -19,6 +21,7 @@ import {
   rolloutPageGuidance,
 } from "./codex_ipc_rollout_reader.mjs";
 import { materializeDispatch } from "./codex_ipc_reply_harvest.mjs";
+import { parseSteerMarkedText, STEER_TURN_RE } from "./codex_ipc_steer.mjs";
 
 export const DEFAULT_WAIT_BUDGET_MS = 0;
 export const DEFAULT_WAIT_INTERVAL_MS = 250;
@@ -341,6 +344,143 @@ async function loadQueueReader() {
   return readQueuedItem;
 }
 
+// --steer-* (opt-in, route (a)): the steer-aware path for a dispatch queued with --steer-if-gpt.
+// Delivery comes from the shared reader's steer correlator over the same records; a not-yet-seen
+// delivery is refined to "uncertain" only when the queue store still holds Core's steer receipt for
+// this item and T. A receipt, enqueue acceptance or a vanished row is never proof of delivery.
+async function loadSteerReceiptReader() {
+  const { readQueuedSteerReceipt } = await import(new URL("./codex_ipc_queue.mjs", import.meta.url));
+  return readQueuedSteerReceipt;
+}
+
+async function steerEvaluation(records, parserDiagnostics, options, injected, pageSize) {
+  const correlated = Number.isSafeInteger(pageSize) && pageSize < options.steer.boundaryOffset
+    ? {
+        mode: "unknown",
+        reason: "boundary-beyond-page",
+        expectedTurnId: options.steer.turnId,
+        deliveryTurnId: null,
+        deliveryLine: null,
+        deliveryByteOffset: null,
+        deliveryCount: 0,
+        completion: null,
+      }
+    : correlateSteerDelivery(records, parserDiagnostics, {
+        turnId: options.steer.turnId,
+        text: options.steer.text,
+        boundaryOffset: options.steer.boundaryOffset,
+        dispatchId: options.dispatchId,
+      });
+  let { mode, reason } = correlated;
+  if (mode === "not-seen" && options.queueItemId) {
+    let receipt;
+    try {
+      const read = injected.readQueuedSteerReceipt || await loadSteerReceiptReader();
+      receipt = await read({ dbPath: options.queueDbPath, queueId: options.queueItemId });
+    } catch {
+      receipt = { status: "unavailable", reason: "receipt-check-error" };
+    }
+    if (receipt?.status === "present") {
+      if (receipt.threadId === options.threadId && receipt.expectedTurnId === options.steer.turnId) {
+        mode = "uncertain";
+        reason = "receipt-without-append";
+      } else {
+        mode = "unknown";
+        reason = "receipt-mismatch";
+      }
+    }
+  }
+  return {
+    ...correlated,
+    mode,
+    reason,
+    // The page check vetoes certification when the delivery lies past a successor's cutoff.
+    view: {
+      latestOccurrence: Number.isSafeInteger(correlated.deliveryByteOffset)
+        ? { markerByteOffset: correlated.deliveryByteOffset }
+        : null,
+    },
+  };
+}
+
+function steerReport(steer) {
+  return {
+    code: "steer-delivery",
+    mode: steer.mode,
+    reason: steer.reason,
+    expectedTurnId: steer.expectedTurnId,
+    deliveryTurnId: steer.deliveryTurnId,
+    deliveryLine: steer.deliveryLine,
+    deliveryCount: steer.deliveryCount,
+  };
+}
+
+const REPLY_MARKER_READ_LIMIT = 16 * 1024 * 1024;
+
+function readReplyMarker(filePath, dispatchId) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > REPLY_MARKER_READ_LIMIT) return "unreadable";
+    return classifyReplyMarker(fs.readFileSync(filePath, "utf8"), dispatchId);
+  } catch {
+    return "unreadable";
+  }
+}
+
+// Completion is separate from delivery: done needs the delivery's own turn completed (not aborted
+// or superseded) and a reply bound to this dispatch by a line IPC-REPLY <dispatchId>, anywhere in
+// it (classifyReplyMarker). A missing or mismatched line, a duplicate or an unknown attribution is
+// never success, and nothing here authorises a resend or a plain steer.
+function resolveSteerCompletion(steer, options) {
+  const diagnostics = [];
+  if (steer.mode === "unknown") return { token: "unavailable", diagnostics };
+  if (steer.mode !== "steered" && steer.mode !== "queued") return { token: "pending", diagnostics };
+  const completion = steer.completion;
+  if (!completion || completion.status !== "complete") {
+    const status = completion?.status || "pending";
+    if (status !== "pending") {
+      diagnostics.push({ code: "steer-completion", status, reason: completion.reason });
+    }
+    return { token: WAIT_TOKENS.includes(status) ? status : "unavailable", diagnostics };
+  }
+  const resolution = replyPathResolution(options);
+  diagnostics.push(...(resolution.diagnostics || []));
+  if (resolution.status === "ambiguous" || resolution.status === "unavailable") {
+    return { token: "unavailable", diagnostics };
+  }
+  const reply = resolution.status === "resolved"
+    ? inspectReply(resolution.path)
+    : { valid: false, present: (resolution.paths || []).length > 0, diagnostics: [] };
+  diagnostics.push(...reply.diagnostics);
+  if (completion.freshness !== "settled") {
+    diagnostics.push({
+      code: "dispatch-freshness-unsettled",
+      status: "unavailable",
+      reason: completion.freshness,
+    });
+    return { token: "unavailable", diagnostics };
+  }
+  if (reply.valid) {
+    const marker = readReplyMarker(resolution.path, options.dispatchId);
+    diagnostics.push({ code: "steer-reply-marker", source: "reply-file", status: marker });
+    if (marker === "bound") return { token: "done", replySource: "reply-file", diagnostics };
+    return { token: marker === "missing" ? "reply-missing" : "unavailable", diagnostics };
+  }
+  if (reply.present) return { token: "reply-missing", diagnostics };
+  const marker = completion.certifiable ? completion.replyMarker : "missing";
+  diagnostics.push({
+    code: "steer-reply-marker",
+    source: "final-message",
+    status: marker,
+    ...(completion.certifiable ? {} : { reason: completion.reason }),
+  });
+  if (marker === "mismatch") return { token: "unavailable", diagnostics };
+  if (options.acceptRolloutFallback && completion.certifiable && marker === "bound") {
+    return { token: "done", replySource: "rollout-fallback", diagnostics };
+  }
+  return { token: "reply-missing", diagnostics };
+}
+
 // The intended host kind the wake would use, resolved like the shared host policy (flag, then
 // CODEX_IPC_INTENDED_HOST, then <transport root>/host-policy.json, then package). Only an alternate
 // host may be woken; this pre-check keeps the helper from even starting for a package host, and
@@ -612,6 +752,12 @@ export async function waitForCompletion(options, injected = {}) {
     diagnostics.push(item);
     if (typeof injected.onDiagnostic === "function") injected.onDiagnostic(item);
   }, budgetMs);
+  // --steer-*: the latest steer evaluation, reported with every determination of a steer wait.
+  // Without --steer-* this is null and every result below is returned unchanged.
+  let steerLast = null;
+  const withSteer = (result) => (options.steer && steerLast
+    ? { ...result, diagnostics: [...result.diagnostics, steerReport(steerLast)] }
+    : result);
 
   let staleSnapshotRecorded = false;
   // "current" may certify; "stale" (the page grew after this read) keeps polling and never
@@ -659,6 +805,11 @@ export async function waitForCompletion(options, injected = {}) {
       if (lastLocation.status === "found") {
         candidatePath = lastLocation.path;
         candidateIdentityKey = lastLocation.candidates?.[0]?.identityKey || null;
+        // A steer boundary names one physical page; another page cannot carry its offsets.
+        if (options.steer && candidateIdentityKey !== options.steer.pageIdentity) {
+          diagnostics.push({ code: "steer-page-identity-mismatch" });
+          return { token: "unavailable", diagnostics };
+        }
       }
     }
 
@@ -673,8 +824,10 @@ export async function waitForCompletion(options, injected = {}) {
         !forceCertifyingRead &&
         inspectNoGrowth(candidatePath, cursor).unchanged;
       if (unchangedWithoutCertification) {
-        const lifecycle = dispatchLifecycle(records, diagnostics, options.dispatchId);
-        if (pageStatus(lifecycle) === "unproven") return { token: "unavailable", diagnostics };
+        const lifecycle = options.steer
+          ? steerLast?.view || null
+          : dispatchLifecycle(records, diagnostics, options.dispatchId);
+        if (pageStatus(lifecycle) === "unproven") return withSteer({ token: "unavailable", diagnostics });
       } else {
         const parsed = readRollout(candidatePath, {
           ...(cursor ? { cursor } : {}),
@@ -702,7 +855,21 @@ export async function waitForCompletion(options, injected = {}) {
           }
         }
 
-        if (readerAtCompleteEof) {
+        if (readerAtCompleteEof && options.steer) {
+          steerLast = await steerEvaluation(records, diagnostics, options, injected, cursor?.size);
+          const page = pageStatus(steerLast.view);
+          if (page === "unproven") return withSteer({ token: "unavailable", diagnostics });
+          const resolved = page === "current"
+            ? resolveSteerCompletion(steerLast, options)
+            : { token: "pending", diagnostics: [] };
+          if (resolved.token !== "pending") {
+            return withSteer({
+              token: resolved.token,
+              diagnostics: [...diagnostics, ...resolved.diagnostics],
+              replySource: resolved.replySource,
+            });
+          }
+        } else if (readerAtCompleteEof) {
           const lifecycle = dispatchLifecycle(records, diagnostics, options.dispatchId);
           const page = pageStatus(lifecycle);
           if (page === "unproven") return { token: "unavailable", diagnostics };
@@ -740,7 +907,7 @@ export async function waitForCompletion(options, injected = {}) {
   }
   // No remaining loop exit can certify completion. Do not repeat the completed
   // pending evaluation's page assessment or reply read at the budget edge.
-  return { token: "pending", diagnostics };
+  return withSteer({ token: "pending", diagnostics });
 }
 
 function serializeDiagnostic(item) {
@@ -789,6 +956,13 @@ Options:
   --no-wake                 With --queue-id: never run the wake.
   --intended-host <value>   With --queue-id: the handoff's --intended-host (package or an
                             absolute executable), used only by the wake.
+  --steer-turn <T> --steer-text <text> --steer-offset <bytes> --steer-page-identity <id>
+                            Opt-in, together and with --rollout-path, for a --steer-if-gpt dispatch
+                            (the handoff prints them): the pre-enqueue boundary. The waiter then
+                            reports WAIT_DIAGNOSTIC steer-delivery (steered, queued, uncertain,
+                            not-seen or unknown), and done also needs the delivery's own turn
+                            complete with a reply that carries the line IPC-REPLY <dispatch>
+                            (anywhere: a trailer may follow it).
 
 Environment:
   CODEX_IPC_ROLLOUT_PATH      same validation as --rollout-path; flag wins
@@ -841,6 +1015,10 @@ export function parseWaitArgs(argv, env = process.env) {
     queueDbPath: null,
     noWake: false,
     intendedHost: null,
+    steerTurn: null,
+    steerText: null,
+    steerOffset: null,
+    steerPageIdentity: null,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -894,6 +1072,18 @@ export function parseWaitArgs(argv, env = process.env) {
       case "--intended-host":
         raw.intendedHost = takeValue(argv, ++index, arg);
         break;
+      case "--steer-turn":
+        raw.steerTurn = takeValue(argv, ++index, arg);
+        break;
+      case "--steer-text":
+        raw.steerText = takeValue(argv, ++index, arg);
+        break;
+      case "--steer-offset":
+        raw.steerOffset = takeValue(argv, ++index, arg);
+        break;
+      case "--steer-page-identity":
+        raw.steerPageIdentity = takeValue(argv, ++index, arg);
+        break;
       default:
         throw new Error(`unknown argument: ${arg}`);
     }
@@ -935,6 +1125,35 @@ export function parseWaitArgs(argv, env = process.env) {
   const budgetSource = raw.budgetMs ?? env.CODEX_IPC_WAIT_BUDGET_MS;
   const intervalSource = raw.intervalMs ?? env.CODEX_IPC_WAIT_INTERVAL_MS;
   const rolloutSource = raw.rolloutPath || env.CODEX_IPC_ROLLOUT_PATH || null;
+  // --steer-*: the pre-enqueue boundary of a --steer-if-gpt dispatch, all four or none. The text
+  // must be exactly this dispatch's marked line for that turn, and the boundary needs one page.
+  const steerValues = [raw.steerTurn, raw.steerText, raw.steerOffset, raw.steerPageIdentity];
+  let steer = null;
+  if (steerValues.some((value) => value !== null)) {
+    if (steerValues.some((value) => value === null)) {
+      throw new Error("--steer-turn, --steer-text, --steer-offset and --steer-page-identity go together");
+    }
+    if (!STEER_TURN_RE.test(raw.steerTurn)) throw new Error("--steer-turn must be a turn id");
+    if (!/^(?:0|[1-9][0-9]{0,15})$/u.test(raw.steerOffset) ||
+        !Number.isSafeInteger(Number(raw.steerOffset))) {
+      throw new Error("--steer-offset must be a byte offset");
+    }
+    const marked = parseSteerMarkedText(raw.steerText);
+    if (!marked || marked.turnId !== raw.steerTurn ||
+        marked.taskPath.split(/[\\/]/u).at(-1) !== `${raw.dispatchId}.task.md`) {
+      throw new Error("--steer-text must be the marked text for this dispatch and --steer-turn");
+    }
+    if (/[\u0000-\u001f\u007f]/u.test(raw.steerPageIdentity)) {
+      throw new Error("--steer-page-identity must be a page identity");
+    }
+    if (!rolloutSource) throw new Error("--steer-turn requires --rollout-path");
+    steer = {
+      turnId: raw.steerTurn,
+      text: raw.steerText,
+      boundaryOffset: Number(raw.steerOffset),
+      pageIdentity: raw.steerPageIdentity,
+    };
+  }
   const transportRoot = raw.transportRoot || env.CODEX_IPC_ROOT ||
     path.join(os.homedir(), ".claude", "ipc");
   return {
@@ -971,6 +1190,7 @@ export function parseWaitArgs(argv, env = process.env) {
       // The wake is on by default for a queue dispatch; --no-wake opts out.
       wake: raw.queueItemId !== null && !raw.noWake,
       intendedHost: raw.intendedHost,
+      steer,
     },
   };
 }

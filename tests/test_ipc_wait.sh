@@ -43,7 +43,7 @@ const {
   parseWaitArgs,
   waitForCompletion,
 } = api;
-const { assessRolloutPageSupersession, readRolloutFile } = await import(
+const { assessRolloutPageSupersession, classifyReplyMarker, readRolloutFile } = await import(
   pathToFileURL(path.join(path.dirname(waitPath), "codex_ipc_rollout_reader.mjs"))
 );
 
@@ -2721,6 +2721,416 @@ await test("CLI: a polling queue wait on a package host skips the wake without r
   assert.equal(quiet.status, 2);
   assert.deepEqual(wakeLines(quiet.stderr), []);
 });
+
+// --steer-*: the steer-aware waiter for a --steer-if-gpt dispatch (route (a)). Fixtures are
+// synthetic rollout pages: T is open at the pre-enqueue byte boundary, and the marked text then
+// arrives inside T (steered), as the first input of a new turn (queued fallback), or not at all.
+const steerTurn = "0f0f00a1-0000-4000-8000-0000000000a1";
+const laterTurn = "0f0f00b1-0000-4000-8000-0000000000b1";
+const steerTaskPath = `C:/handoff/${taskName}`;
+const steerText = `[ipc-steer] ${steerTurn} read "${steerTaskPath}" and proceed`;
+const replyLine = `IPC-REPLY ${dispatch}`;
+const { readQueuedSteerReceipt } = await import(
+  pathToFileURL(path.join(path.dirname(waitPath), "codex_ipc_queue.mjs"))
+);
+const steerModule = await import(
+  pathToFileURL(path.join(path.dirname(waitPath), "codex_ipc_steer.mjs"))
+);
+
+function turnContext(turnId, model = "gpt-6.2-sol") {
+  return { type: "turn_context", payload: { turn_id: turnId, model } };
+}
+
+function steerOpenPrefix() {
+  return [
+    sessionMeta(),
+    event("task_started", steerTurn),
+    turnContext(steerTurn),
+    event("user_message", steerTurn, { message: "the turn's own original task" }),
+    event("agent_message", steerTurn, { phase: "commentary", message: "working on the original task" }),
+  ];
+}
+
+// Writes prefix + suffix and returns the byte boundary between them (the gate's offset).
+function writeSteerCase(name, prefix, suffix, options = {}) {
+  const root = caseDir(name);
+  const head = prefix.map((item) => `${JSON.stringify(item)}\n`).join("");
+  const tail = suffix.map((item) => (typeof item === "string" ? item : `${JSON.stringify(item)}\n`)).join("");
+  fs.mkdirSync(root, { recursive: true });
+  const rollout = path.join(root, `rollout-${thread}.jsonl`);
+  fs.writeFileSync(rollout, head + tail + (options.partial || ""));
+  const identity = readRolloutFile(rollout).cursor?.identityKey
+    || fs.statSync(rollout, { bigint: true }).dev + ":" + fs.statSync(rollout, { bigint: true }).ino;
+  return { root, rollout, boundary: Buffer.byteLength(head), identity };
+}
+
+function steerOptions(fixture, replyPath = null, extra = {}) {
+  return directOptions(fixture.root, fixture.rollout, replyPath, {
+    acceptRolloutFallback: true,
+    steer: {
+      turnId: steerTurn,
+      text: steerText,
+      boundaryOffset: fixture.boundary,
+      pageIdentity: fixture.identity,
+    },
+    ...extra,
+  });
+}
+
+function steerDelivery(result) {
+  return result.diagnostics.filter((item) => item.code === "steer-delivery").at(-1) || null;
+}
+
+function finalAnswer(turnId, body) {
+  return [
+    event("agent_message", turnId, { phase: "final_answer", message: body }),
+    event("task_complete", turnId, { last_agent_message: body }),
+  ];
+}
+
+await test("steer: the marker grammar binds T and the task path; the reply line is IPC-REPLY <dispatch>", () => {
+  assert.equal(steerModule.steerMarkedText(steerTurn, steerTaskPath), steerText);
+  assert.deepEqual(steerModule.parseSteerMarkedText(steerText), { turnId: steerTurn, taskPath: steerTaskPath });
+  for (const bad of [`read "${steerTaskPath}" and proceed`, `[ipc-steer]  ${steerTurn} read "${steerTaskPath}" and proceed`,
+    `[ipc-steer] ${steerTurn} read "${steerTaskPath}" and proceed\n`, `[ipc-steer] a"b read "${steerTaskPath}" and proceed`]) {
+    assert.equal(steerModule.parseSteerMarkedText(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(steerModule.replyMarkerLine(dispatch), replyLine);
+  assert.equal(steerModule.classifyGptModel("gpt-6.2-sol"), "gpt");
+  for (const other of ["GPT-6.2", "codex-auto-review", "qwen3.8:27b", "claude-opus-5-5", "o4-mini"]) {
+    assert.equal(steerModule.classifyGptModel(other), "other", other);
+  }
+  for (const unknown of [null, undefined, "", "  ", 7]) {
+    assert.equal(steerModule.classifyGptModel(unknown), "unknown");
+  }
+});
+
+await test("steer: the steer flags parse only together, for this dispatch's marked text, with a page", () => {
+  const base = ["--thread", thread, "--dispatch", dispatch, "--rollout-path", "C:/x/rollout.jsonl"];
+  const steerArgs = ["--steer-turn", steerTurn, "--steer-text", steerText, "--steer-offset", "123",
+    "--steer-page-identity", "1:2"];
+  const parsed = parseWaitArgs([...base, ...steerArgs], {}).options;
+  assert.deepEqual(parsed.steer, {
+    turnId: steerTurn, text: steerText, boundaryOffset: 123, pageIdentity: "1:2",
+  });
+  assert.equal(parseWaitArgs(base, {}).options.steer, null, "no steer mode without the flags");
+  assert.throws(() => parseWaitArgs([...base, "--steer-turn", steerTurn], {}), /go together/);
+  assert.throws(() => parseWaitArgs(["--thread", thread, "--dispatch", dispatch, ...steerArgs], {}),
+    /requires --rollout-path/);
+  const swap = (index, value) => { const copy = [...steerArgs]; copy[index] = value; return copy; };
+  assert.throws(() => parseWaitArgs([...base, ...swap(3, steerText.replace(dispatch, "9100000000-2-abcdef0123456789"))], {}),
+    /marked text/);
+  assert.throws(() => parseWaitArgs([...base, ...swap(1, laterTurn)], {}), /marked text/);
+  assert.throws(() => parseWaitArgs([...base, ...swap(5, "-1")], {}), /--steer-offset/);
+  assert.throws(() => parseWaitArgs([...base, ...swap(5, "01")], {}), /--steer-offset/);
+  assert.throws(() => parseWaitArgs([...base, ...swap(1, "bad turn")], {}), /--steer-turn/);
+});
+
+await test("steer: an exact steer into T with a bound final answer is steered and done", async () => {
+  const fixture = writeSteerCase("steer-exact", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    event("agent_message", steerTurn, { phase: "commentary", message: "switching to the handoff" }),
+    ...finalAnswer(steerTurn, `both tasks are done\n${replyLine}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(result.token, "done");
+  assert.equal(result.replySource, "rollout-fallback");
+  const delivery = steerDelivery(result);
+  assert.equal(delivery.mode, "steered");
+  assert.equal(delivery.deliveryTurnId, steerTurn);
+  assert.ok(result.diagnostics.some((item) => item.code === "steer-reply-marker" && item.status === "bound"));
+});
+
+await test("steer: the two records of one input (same item id) count once", async () => {
+  const userItem = (id) => ({
+    type: "event_msg",
+    payload: {
+      type: "item_completed", turn_id: steerTurn, thread_id: thread,
+      item: { type: "UserMessage", id, content: [{ type: "input_text", text: steerText }] },
+    },
+  });
+  const fixture = writeSteerCase("steer-one-input-two-records", steerOpenPrefix(), [
+    userItem("steer-item-1"),
+    userItem("steer-item-1"),
+    ...finalAnswer(steerTurn, `done\n${replyLine}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(steerDelivery(result).mode, "steered");
+  assert.equal(steerDelivery(result).deliveryCount, 1);
+  assert.equal(result.token, "done");
+});
+
+await test("steer: a bound reply file completes the steered turn; an unbound one is not done", async () => {
+  const fixture = writeSteerCase("steer-reply-file", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, "see the reply file"),
+  ]);
+  const replyPath = writeReply(path.join(fixture.root, "transport", `${dispatch}.reply.md`),
+    `the reply body\n${replyLine}\n`);
+  const bound = await waitForCompletion(steerOptions(fixture, replyPath));
+  assert.equal(bound.token, "done");
+  assert.equal(bound.replySource, "reply-file");
+  writeReply(replyPath, "a reply body without the dispatch line\n");
+  const unbound = await waitForCompletion(steerOptions(fixture, replyPath));
+  assert.equal(unbound.token, "reply-missing");
+  assert.ok(unbound.diagnostics.some((item) => item.code === "steer-reply-marker" &&
+    item.source === "reply-file" && item.status === "missing"));
+  writeReply(replyPath, "body\nIPC-REPLY 9100000000-2-abcdef0123456789\n");
+  const mismatched = await waitForCompletion(steerOptions(fixture, replyPath));
+  assert.equal(mismatched.token, "unavailable");
+});
+
+// Trailers shaped after the ones Codex Desktop asks a receiver to put last (a memory-citation
+// block, a directive on its own line): the bound line need not be the last line.
+const citationTrailer = "<oai-mem-citation>\nmemory: an example note\n</oai-mem-citation>";
+const directiveTrailer = "::example-directive{name=\"trailer\"}";
+
+await test("steer: the reply marker binds on any trimmed line; another dispatch's line anywhere is a mismatch", () => {
+  const otherLine = "IPC-REPLY 9100000000-2-abcdef0123456789";
+  for (const bound of [`body\n${replyLine}`, `body\n${replyLine}\n\n${citationTrailer}\n`,
+    `${replyLine}\nbody after`, `body\r\n  ${replyLine}\t\r\n${directiveTrailer}`]) {
+    assert.equal(classifyReplyMarker(bound, dispatch), "bound", JSON.stringify(bound));
+  }
+  for (const mismatch of [`body\n${otherLine}`, `body\n${replyLine}\n${otherLine}`,
+    `${otherLine}\nbody\n${replyLine}\n${citationTrailer}`]) {
+    assert.equal(classifyReplyMarker(mismatch, dispatch), "mismatch", JSON.stringify(mismatch));
+  }
+  for (const missing of ["body only", `body mentions ${replyLine} inline`, `body\n${citationTrailer}`,
+    `IPC-REPLY\t${dispatch}`, "", null]) {
+    assert.equal(classifyReplyMarker(missing, dispatch), "missing", JSON.stringify(missing));
+  }
+});
+
+await test("steer: a bound final answer followed by a citation block is steered and done", async () => {
+  const fixture = writeSteerCase("steer-final-then-trailer", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, `both tasks are done\n${replyLine}\n\n${citationTrailer}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(steerDelivery(result).mode, "steered");
+  assert.equal(result.token, "done");
+  assert.equal(result.replySource, "rollout-fallback");
+  assert.ok(result.diagnostics.some((item) => item.code === "steer-reply-marker" &&
+    item.source === "final-message" && item.status === "bound"));
+});
+
+await test("steer: a bound reply file followed by a trailer is done", async () => {
+  const fixture = writeSteerCase("steer-reply-file-then-trailer", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, "see the reply file"),
+  ]);
+  const replyPath = writeReply(path.join(fixture.root, "transport", `${dispatch}.reply.md`),
+    `the reply body\n${replyLine}\n${directiveTrailer}\n\n${citationTrailer}\n`);
+  const result = await waitForCompletion(steerOptions(fixture, replyPath));
+  assert.equal(result.token, "done");
+  assert.equal(result.replySource, "reply-file");
+  assert.ok(result.diagnostics.some((item) => item.code === "steer-reply-marker" &&
+    item.source === "reply-file" && item.status === "bound"));
+});
+
+await test("steer: T ending first, the marked text starting a new turn is the queued fallback", async () => {
+  const fixture = writeSteerCase("steer-queued-fallback", steerOpenPrefix(), [
+    ...finalAnswer(steerTurn, "the original task is done"),
+    event("task_started", laterTurn),
+    turnContext(laterTurn),
+    event("user_message", laterTurn, { message: steerText }),
+    ...finalAnswer(laterTurn, `handoff done\n${replyLine}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(steerDelivery(result).mode, "queued");
+  assert.equal(steerDelivery(result).deliveryTurnId, laterTurn);
+  assert.equal(result.token, "done");
+});
+
+await test("steer: a stale T (closed before the boundary) is unknown, never done", async () => {
+  const prefix = [...steerOpenPrefix(), ...finalAnswer(steerTurn, `already over\n${replyLine}`)];
+  const fixture = writeSteerCase("steer-stale-turn", prefix, [
+    event("task_started", laterTurn),
+    event("user_message", laterTurn, { message: steerText }),
+    ...finalAnswer(laterTurn, `done\n${replyLine}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(result.token, "unavailable");
+  assert.equal(steerDelivery(result).mode, "unknown");
+  assert.equal(steerDelivery(result).reason, "boundary-stale");
+  const absent = writeSteerCase("steer-turn-absent", [sessionMeta(), event("task_started", laterTurn),
+    event("user_message", laterTurn, { message: "other" })], [
+    event("user_message", laterTurn, { message: steerText }),
+  ]);
+  const missing = await waitForCompletion(steerOptions(absent));
+  assert.equal(missing.token, "unavailable");
+  assert.equal(steerDelivery(missing).reason, "boundary-turn-not-found");
+});
+
+await test("steer: the marked text mid-turn in another turn is the wrong turn, never done", async () => {
+  const fixture = writeSteerCase("steer-wrong-turn", steerOpenPrefix(), [
+    ...finalAnswer(steerTurn, "original done"),
+    event("task_started", laterTurn),
+    event("user_message", laterTurn, { message: "a human follow-up" }),
+    event("user_message", laterTurn, { message: steerText }),
+    ...finalAnswer(laterTurn, `done\n${replyLine}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(result.token, "unavailable");
+  assert.equal(steerDelivery(result).reason, "wrong-turn");
+});
+
+await test("steer: an unrelated same-turn reply (no IPC-REPLY line) is not done", async () => {
+  const fixture = writeSteerCase("steer-unrelated-reply", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, "the answer to the original task only"),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(steerDelivery(result).mode, "steered");
+  assert.equal(result.token, "reply-missing");
+  assert.ok(result.diagnostics.some((item) => item.code === "steer-reply-marker" && item.status === "missing"));
+  // A final that came before the steer cannot answer it either.
+  const early = writeSteerCase("steer-final-before-input", steerOpenPrefix(), [
+    event("agent_message", steerTurn, { phase: "final_answer", message: `early\n${replyLine}` }),
+    event("user_message", steerTurn, { message: steerText }),
+    event("task_complete", steerTurn, { last_agent_message: `early\n${replyLine}` }),
+  ]);
+  const earlyResult = await waitForCompletion(steerOptions(early));
+  assert.notEqual(earlyResult.token, "done");
+  // Another dispatch's IPC-REPLY line is a mismatch.
+  const other = writeSteerCase("steer-reply-mismatch", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, "done\nIPC-REPLY 9100000000-2-abcdef0123456789"),
+  ]);
+  assert.equal((await waitForCompletion(steerOptions(other))).token, "unavailable");
+});
+
+await test("steer: a duplicate delivery is never done and authorises nothing", async () => {
+  const fixture = writeSteerCase("steer-duplicate", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, `done\n${replyLine}`),
+    event("task_started", laterTurn),
+    event("user_message", laterTurn, { message: steerText }),
+    ...finalAnswer(laterTurn, `done again\n${replyLine}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(result.token, "unavailable");
+  assert.equal(steerDelivery(result).reason, "duplicate-delivery");
+  assert.equal(steerDelivery(result).deliveryCount, 2);
+});
+
+await test("steer: an incomplete rollout (open turn or a partial last record) stays pending", async () => {
+  const open = writeSteerCase("steer-open", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    event("agent_message", steerTurn, { phase: "commentary", message: `working\n${replyLine}` }),
+  ]);
+  const openResult = await waitForCompletion(steerOptions(open));
+  assert.equal(openResult.token, "pending", "an intermediate assistant line is not completion");
+  assert.equal(steerDelivery(openResult).mode, "steered");
+  const partial = writeSteerCase("steer-partial", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    event("agent_message", steerTurn, { phase: "final_answer", message: `done\n${replyLine}` }),
+  ], { partial: JSON.stringify(event("task_complete", steerTurn, { last_agent_message: `done\n${replyLine}` })).slice(0, 40) });
+  const partialResult = await waitForCompletion(steerOptions(partial));
+  assert.notEqual(partialResult.token, "done");
+});
+
+await test("steer: an unknown enqueue with nothing in the rollout stays pending (not-seen); a retained receipt is uncertain", async () => {
+  const fixture = writeSteerCase("steer-unknown-enqueue", steerOpenPrefix(), [
+    event("agent_message", steerTurn, { phase: "commentary", message: `still on ${taskName}` }),
+  ]);
+  const unknownEnqueue = await waitForCompletion(steerOptions(fixture));
+  assert.equal(unknownEnqueue.token, "pending");
+  assert.equal(steerDelivery(unknownEnqueue).mode, "not-seen", "a stray task name is not a delivery");
+  const withQueue = (receipt, item = { status: "absent" }) => waitForCompletion(
+    steerOptions(fixture, null, { queueItemId: queueId, queueDbPath: "unused", wake: false }),
+    { readQueuedItem: async () => item, readQueuedSteerReceipt: async () => receipt },
+  );
+  const vanished = await withQueue({ status: "absent" });
+  assert.equal(vanished.token, "pending", "a vanished queue row is not proof");
+  assert.equal(steerDelivery(vanished).mode, "not-seen");
+  const uncertain = await withQueue({ status: "present", queueId, threadId: thread, expectedTurnId: steerTurn });
+  assert.equal(uncertain.token, "pending");
+  assert.equal(steerDelivery(uncertain).mode, "uncertain");
+  const mismatch = await withQueue({ status: "present", queueId, threadId: thread, expectedTurnId: laterTurn });
+  assert.equal(mismatch.token, "unavailable");
+  assert.equal(steerDelivery(mismatch).reason, "receipt-mismatch");
+});
+
+await test("steer: another occurrence of the task file, text before the boundary, or a replaced page is unknown", async () => {
+  const foreign = writeSteerCase("steer-foreign", steerOpenPrefix(), [
+    ...finalAnswer(steerTurn, "original done"),
+    event("task_started", laterTurn),
+    event("user_message", laterTurn, { message: `read "${steerTaskPath}" and proceed` }),
+    ...finalAnswer(laterTurn, `done\n${replyLine}`),
+  ]);
+  const foreignResult = await waitForCompletion(steerOptions(foreign));
+  assert.equal(foreignResult.token, "unavailable");
+  assert.equal(steerDelivery(foreignResult).reason, "foreign-dispatch-occurrence");
+  const before = writeSteerCase("steer-before-boundary", [
+    ...steerOpenPrefix(), event("user_message", steerTurn, { message: steerText }),
+  ], [...finalAnswer(steerTurn, `done\n${replyLine}`)]);
+  const beforeResult = await waitForCompletion(steerOptions(before));
+  assert.equal(beforeResult.token, "unavailable");
+  assert.equal(steerDelivery(beforeResult).reason, "text-before-boundary");
+  const fixture = writeSteerCase("steer-identity", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, `done\n${replyLine}`),
+  ]);
+  const replaced = await waitForCompletion({ ...steerOptions(fixture),
+    steer: { ...steerOptions(fixture).steer, pageIdentity: "0:0" } });
+  assert.equal(replaced.token, "unavailable");
+  assert.ok(replaced.diagnostics.some((item) => item.code === "steer-page-identity-mismatch"));
+});
+
+await test("steer: an aborted steered turn is aborted; a later human input in it blocks done", async () => {
+  const aborted = writeSteerCase("steer-aborted", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    event("turn_aborted", steerTurn),
+  ]);
+  assert.equal((await waitForCompletion(steerOptions(aborted))).token, "aborted");
+  const intervening = writeSteerCase("steer-intervening", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    event("user_message", steerTurn, { message: "and one more human note" }),
+    ...finalAnswer(steerTurn, `done\n${replyLine}`),
+  ]);
+  assert.equal((await waitForCompletion(steerOptions(intervening))).token, "unavailable");
+});
+
+await test("steer: the receipt reader is read-only and reports a missing table as unavailable", async () => {
+  const store = path.join(caseDir("steer-receipt-store"), "queue_1.sqlite");
+  await writeQueueStore(store, []);
+  assert.deepEqual(await readQueuedSteerReceipt({ dbPath: store, queueId }, {}),
+    { status: "unavailable", reason: "receipt-table-absent" });
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(store);
+  db.exec("create table queued_steer_receipts (id text primary key not null, thread_id text not null, " +
+    "expected_turn_id text not null, payload_json text not null, created_at_ms integer not null, " +
+    "updated_at_ms integer not null)");
+  db.prepare("insert into queued_steer_receipts values (?,?,?,?,?,?)").run(queueId, thread.toUpperCase(), steerTurn, "{}", 1, 1);
+  db.close();
+  const before = fs.readFileSync(store);
+  assert.deepEqual(await readQueuedSteerReceipt({ dbPath: store, queueId }, {}),
+    { status: "present", queueId, threadId: thread, expectedTurnId: steerTurn });
+  assert.deepEqual(await readQueuedSteerReceipt({ dbPath: store, queueId: "0f0f0002-0000-4000-8000-000000000002" }, {}),
+    { status: "absent" });
+  assert.ok(before.equals(fs.readFileSync(store)), "the store bytes are unchanged");
+  assert.deepEqual(await readQueuedSteerReceipt({ dbPath: store, queueId }, { CODEX_IPC_SQLITE_READER: "python" }),
+    { status: "unavailable", reason: "sqlite-reader-selected" });
+});
+
+await test("steer: CLI steer mode prints its delivery diagnostic; stdout stays the token", () => {
+  const fixture = writeSteerCase("steer-cli", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, `done\n${replyLine}`),
+  ]);
+  const args = ["--thread", thread, "--dispatch", dispatch, "--rollout-path", fixture.rollout,
+    "--sessions-root", fixture.root, "--accept-rollout-fallback", "--status-exit-codes",
+    "--steer-turn", steerTurn, "--steer-text", steerText, "--steer-offset", String(fixture.boundary),
+    "--steer-page-identity", fixture.identity];
+  const result = cli(args, { CODEX_IPC_SESSIONS_ROOT: fixture.root });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "done\n");
+  assert.match(result.stderr, /WAIT_DIAGNOSTIC \{"code":"steer-delivery","mode":"steered"/);
+  const plain = cli(args.slice(0, 9), { CODEX_IPC_SESSIONS_ROOT: fixture.root });
+  assert.doesNotMatch(plain.stderr, /steer-delivery/, "the ordinary wait reports no steer diagnostic");
+});
+
 
 console.log(`RESULT: ${passed} passed, 0 failed`);
 NODE

@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- `--deliver queue` gains the opt-in `--steer-if-gpt` (route (a)'s toolkit side). Without the flag
+  every byte of every send route is unchanged. With it, a read-only send-time gate
+  (`scripts/codex_ipc_steer.mjs gate`) marks the queued line
+  `[ipc-steer] <T> read "<task>" and proceed` only for an active root whose one open turn T, on the
+  database-designated page, runs a `gpt-` model under exactly the `openai` provider, with a `gpt-`
+  next-turn model. Any other fact queues the unmarked line, envelope and `WAIT:` line and prints
+  `STEER: not-eligible -- reason=<token>`. A marked task file asks for a final line
+  `IPC-REPLY <dispatchId>`, and the `WAIT:` line carries the pre-enqueue boundary. The waiter's new
+  `--steer-*` options report a `steer-delivery` diagnostic (`steered`, `queued`, `uncertain`,
+  `not-seen` or `unknown`) and certify `done` only for the delivery's own completed turn with a
+  reply that carries that line anywhere, so a trailer after it still counts. The App's
+  dispatch-time steer is a separate App change.
 - A queue dispatch's waiter now wakes a thread the App has not loaded. The App's queue service
   starts items only on loaded threads, so after an App start or an idle unload a queued item waited
   until someone opened the chat. With `--queue-id` and a positive budget (the printed `WAIT:` line),

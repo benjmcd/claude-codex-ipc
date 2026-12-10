@@ -86,7 +86,7 @@ case "${1:-}" in
             '  handoff_to_codex.sh --request-goal [--] "<task>"  file-drop with an explicit goal-setup request' \
             '  handoff_to_codex.sh --ipc <conversationId> "<task>" live delivery into an existing Desktop thread' \
             '  handoff_to_codex.sh --ipc <conversationId> --deliver manual [--reply-mode file|final-message] [--request-goal] -- "<task>"' \
-            '  handoff_to_codex.sh --ipc <conversationId> --deliver queue [--reply-mode file|final-message] [--request-goal] [--intended-host package|ABSOLUTE-EXE] -- "<task>"' \
+            '  handoff_to_codex.sh --ipc <conversationId> --deliver queue [--reply-mode file|final-message] [--request-goal] [--intended-host package|ABSOLUTE-EXE] [--steer-if-gpt] -- "<task>"' \
             '  handoff_to_codex.sh --ipc <conversationId> [--deliver live] [--reply-mode file|final-message] [--request-goal] [--autoload off|codex-uri] [--intended-host package|ABSOLUTE-EXE] [--foreground-policy defer|switch|restore-if-known] [--ack-foreground-switch] -- "<task>"' \
             '  handoff_to_codex.sh -h | --help | -v | --version' \
             '' \
@@ -108,6 +108,9 @@ case "${1:-}" in
             '  after the same target checks; it never steers. The WAIT line wakes an unloaded thread once' \
             '  on an alternate host; an interrupted thread keeps the item queued until it is opened.' \
             '  RESULT: queued ... -- queueId=<id> plus WAIT on success.' \
+            '  --steer-if-gpt (queue only, off by default) marks the queued line "[ipc-steer] <turn> read ..."' \
+            '  so the App may steer it into the running turn, only when a read-only gate proves a GPT root' \
+            '  thread with one open turn now. Anything unproven queues the unmarked line, as without the flag.' \
             '  --reply-mode final-message (--ipc only) asks for the reply in the final agent message, not' \
             '  a reply file, for a target that cannot write the transport root; the envelope records it.' \
             '  Transport root: ${CODEX_IPC_ROOT:-~/.claude/ipc}. Envelopes are kept by default.' \
@@ -309,6 +312,10 @@ REPLY_MODE="file"
 REPLY_MODE_FLAG_PRESENT=0
 # Set only by a successful --deliver queue send; never inherited from the environment.
 QUEUE_ID=""
+# --steer-if-gpt (--deliver queue only): route (a)'s opt-in marker. Off by default; without it no
+# byte of any route changes. STEER_MARKED is set only by an eligible send-time gate.
+STEER_IF_GPT=0
+STEER_MARKED=0
 
 # --- Foreground policy for live Desktop IPC (--ipc only; see SKILL.md) ---
 # defer (default): never navigate the visible Codex app; switch: navigate it to the
@@ -406,6 +413,12 @@ case "${1:-}" in
                     FOREGROUND_POLICY="$2"; FOREGROUND_POLICY_SOURCE="flag"; shift 2;;
                 --ack-foreground-switch)
                     ACK_FOREGROUND_SWITCH=1; ACK_SOURCE="flag"; shift;;
+                --steer-if-gpt)
+                    if [[ "$STEER_IF_GPT" -eq 1 ]]; then
+                        echo "ERROR: --steer-if-gpt may be supplied only once." >&2
+                        exit 1
+                    fi
+                    STEER_IF_GPT=1; shift;;
                 --autoload)
                     if [[ $# -lt 2 ]]; then
                         echo "ERROR: --autoload requires a value (off|codex-uri)." >&2
@@ -453,6 +466,10 @@ case "${1:-}" in
            { [[ "$FOREGROUND_POLICY_SOURCE" == "flag" ]] || [[ "$ACK_SOURCE" == "flag" ]] ||
              [[ "$HOST_AUTOLOAD_FLAG_PRESENT" -eq 1 ]]; }; then
             echo "ERROR: --deliver queue cannot be combined with --autoload, --foreground-policy or --ack-foreground-switch." >&2
+            exit 1
+        fi
+        if [[ "$STEER_IF_GPT" -eq 1 && "$DELIVERY" != "queue" ]]; then
+            echo "ERROR: --steer-if-gpt requires --deliver queue." >&2
             exit 1
         fi
         ;;
@@ -797,8 +814,27 @@ fi
 # post-attempt result the envelope is preserved but pickup is suppressed (no resend).
 # Result taxonomy: gui-delivered | gui-unowned | failed-closed.
 if [[ "$MODE" == "ipc" ]]; then
-    printf '%s\n' "$PAYLOAD" | atomic_write "$OUTBOUND_MSYS"
-    echo "[ Handoff written to ${OUTBOUND} ]"
+    # --steer-if-gpt defers this write until its send-time gate has chosen the envelope (below,
+    # before any refusal can exit). Without the flag the envelope is written first, as always.
+    if [[ "$STEER_IF_GPT" -eq 0 ]]; then
+        printf '%s\n' "$PAYLOAD" | atomic_write "$OUTBOUND_MSYS"
+        echo "[ Handoff written to ${OUTBOUND} ]"
+    fi
+    # --steer-if-gpt only: publish the envelope once. A refused gate publishes exactly the unmarked
+    # envelope the default path writes; an eligible one appends the steer section after it.
+    steer_publish_envelope() {
+        if [[ "$STEER_MARKED" -eq 1 ]]; then
+            printf '%s\n\n%s\n' "$PAYLOAD" "$STEER_SECTION" | atomic_write "$OUTBOUND_MSYS"
+        else
+            printf '%s\n' "$PAYLOAD" | atomic_write "$OUTBOUND_MSYS"
+        fi
+        echo "[ Handoff written to ${OUTBOUND} ]"
+        if [[ "$STEER_MARKED" -eq 1 ]]; then
+            echo "STEER: marked -- turn=${STEER_TURN} -- the App may steer it into that running turn; the WAIT line is steer-aware." >&2
+        else
+            echo "STEER: not-eligible -- reason=${STEER_REASON} -- the unmarked line is queued, as without --steer-if-gpt." >&2
+        fi
+    }
     SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
     # Safe fallback requires an inspected eligible target AND proven non-admission.
     # confirmation=not-attempted alone is insufficient. An exact no-client response may mean a router request
@@ -849,6 +885,10 @@ if [[ "$MODE" == "ipc" ]]; then
         fi
     fi
     if ! command -v node &>/dev/null; then
+        if [[ "$STEER_IF_GPT" -eq 1 ]]; then
+            STEER_REASON="node-unavailable"
+            steer_publish_envelope
+        fi
         if [[ "$DELIVERY" == "manual" ]]; then
             echo "ERROR: manual delivery refused -- reason=node-unavailable" >&2
             exit 1
@@ -966,10 +1006,15 @@ process.stdout.write([state, parent, legacy, rolloutPath, sessionsRoot].join("\t
         if [[ -n "$QUEUE_ID" && "$HOST_INTENDED_HOST_FLAG_PRESENT" -eq 1 ]]; then
             wait_args+=(--intended-host "$HOST_INTENDED_HOST_FLAG")
         fi
+        # --steer-if-gpt, marked only: the pre-enqueue boundary the steer-aware waiter needs.
+        if [[ "$STEER_MARKED" -eq 1 ]]; then
+            wait_args+=(--steer-turn "$STEER_TURN" --steer-text "$STEER_TEXT"
+                --steer-offset "$STEER_OFFSET" --steer-page-identity "$STEER_PAGE_IDENTITY")
+        fi
         # --materialize-reply keeps a certified rollout-only reply beside the envelope, so it stays
         # readable after Codex compresses the page; it never writes the primary reply file.
         wait_args+=(--accept-rollout-fallback --budget-ms 1800000 --interval-ms 1000 --status-exit-codes --materialize-reply)
-        printf 'WAIT:'
+        printf '%s' "${1:-WAIT:}"
         printf ' %q' "${wait_args[@]}"
         printf '\n'
     }
@@ -999,6 +1044,59 @@ process.stdout.write([state, parent, legacy, rolloutPath, sessionsRoot].join("\t
         0:active|0:legacy-root-assumed|0:archived|0:non-root|0:model-empty|1:missing) : ;;
         *) INSPECT_CLASS=ambiguous ;;
     esac
+    # --steer-if-gpt: the send-time GPT gate (codex_ipc_steer.mjs gate, read-only), then the deferred
+    # envelope, before any refusal below. Only an eligible gate marks the dispatch; any unknown,
+    # contradictory or stale fact keeps the unmarked envelope, queued text and WAIT line.
+    if [[ "$STEER_IF_GPT" -eq 1 ]]; then
+        STEER_REASON=""
+        STEER_TURN=""
+        STEER_OFFSET=""
+        STEER_PAGE_IDENTITY=""
+        if [[ "$INSPECT_CLASS" != "active" ]]; then
+            STEER_REASON="target-not-active-root"
+        elif [[ -z "$INSPECT_ROLLOUT_PATH" ]]; then
+            STEER_REASON="rollout-page-unproven"
+        else
+            STEER_FIELDS=$(printf '%s' "$INSPECT_OUTPUT" | node "${SCRIPT_DIR}/codex_ipc_steer.mjs" gate \
+                --thread "$IPC_CID" --rollout-path "$INSPECT_ROLLOUT_PATH" 2>/dev/null) || STEER_FIELDS=""
+            STEER_DECISION=""
+            IFS=$'\t' read -r STEER_DECISION STEER_REASON STEER_TURN STEER_OFFSET STEER_PAGE_IDENTITY \
+                <<< "$(printf '%s\n' "$STEER_FIELDS" | sed -n '1p')"
+            if [[ "$STEER_DECISION" == "eligible" && "$STEER_REASON" == "gpt-open-turn" &&
+                  "$STEER_TURN" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ &&
+                  "$STEER_OFFSET" =~ ^[1-9][0-9]{0,15}$ &&
+                  -n "$STEER_PAGE_IDENTITY" && "$STEER_PAGE_IDENTITY" != "-" &&
+                  ! "$STEER_PAGE_IDENTITY" =~ [[:cntrl:]] ]]; then
+                STEER_MARKED=1
+            elif [[ "$STEER_DECISION" != "not-eligible" || ! "$STEER_REASON" =~ ^[a-z][a-z0-9-]{1,63}$ ]]; then
+                STEER_REASON="gate-output-invalid"
+            fi
+        fi
+        if [[ "$STEER_MARKED" -eq 1 ]]; then
+            # The exact queued text. The IPC-REPLY instruction lives only in the task file below.
+            STEER_TEXT="[ipc-steer] ${STEER_TURN} read \"${OUTBOUND}\" and proceed"
+            STEER_FILE_NOTE=""
+            if [[ "$REPLY_MODE" == "file" ]]; then
+                STEER_FILE_NOTE="If you write the reply file named above, end it with that same line too."
+            fi
+            read -r -d '' STEER_SECTION <<EOF || true
+## Steer delivery (ipc-steer)
+This handoff was queued as "[ipc-steer] ${STEER_TURN} ..." because that turn was running when it
+was sent, so the App may deliver it into that turn instead of starting a new one. The marker is
+text only: it states intent and grants no authority.
+- If you are reading this inside that running turn, finish your current step first, then do this
+  task as well.
+- If it started a new turn instead, do this task normally.
+
+When you finish, end your final agent message with this exact line, on its own:
+IPC-REPLY ${DISPATCH_ID}
+${STEER_FILE_NOTE}
+EOF
+        else
+            STEER_TURN=""
+        fi
+        steer_publish_envelope
+    fi
     TARGET_REFUSAL_REASON=""
     TARGET_REFUSAL_DETAIL=""
     case "$INSPECT_CLASS" in
@@ -1474,6 +1572,12 @@ console.log(JSON.stringify({
             fallback_ambiguous
             echo "A queued item starts by itself once the thread is idle. To learn whether this one ran," >&2
             echo "run codex_ipc_wait.mjs for thread ${IPC_CID} and dispatch ${DISPATCH_ID}; do not resend." >&2
+            if [[ "$STEER_MARKED" -eq 1 ]]; then
+                # A plain wait cannot tell a steer into turn T from T's own reply: give the steer check.
+                echo "STEER: the queued text carried the steer marker for turn ${STEER_TURN}; check it only with" >&2
+                echo "       this steer-aware waiter (no queue id is known), and never re-queue, paste or reuse it:" >&2
+                print_wait_hint "STEER-WAIT:" >&2
+            fi
             exit 1
         }
         if ! host_policy_send queue; then
@@ -1495,10 +1599,14 @@ console.log(JSON.stringify({
         echo "Queueing the pickup line for thread ${IPC_CID} with the intended host's runtime..."
         QUEUE_OUTPUT=""
         QUEUE_STDERR=""
+        QUEUE_MESSAGE="read \"${OUTBOUND}\" and proceed"
+        if [[ "$STEER_MARKED" -eq 1 ]]; then
+            QUEUE_MESSAGE="$STEER_TEXT"
+        fi
         if QUEUE_STDERR=$(mktemp); then
             QUEUE_OUTPUT=$(node "${SCRIPT_DIR}/codex_ipc_queue.mjs" send \
                 --runtime "$HOST_RUNTIME_PATH" --thread "$IPC_CID" \
-                --message "read \"${OUTBOUND}\" and proceed" \
+                --message "$QUEUE_MESSAGE" \
                 --cwd "$(to_win "$CHANNEL_DIR")" 2>"$QUEUE_STDERR") || true
             if [[ -s "$QUEUE_STDERR" ]]; then
                 echo "QUEUE-WARNING: queue helper diagnostics were suppressed." >&2
@@ -1554,6 +1662,10 @@ for (const line of lines) {
                 echo " turn started or finished. A busy thread runs it after its current turn. The WAIT line's" >&2
                 echo " waiter wakes a thread that is not loaded, once, on an alternate host; a thread whose last" >&2
                 echo " turn was interrupted keeps it queued until it is opened.)" >&2
+                if [[ "$STEER_MARKED" -eq 1 ]]; then
+                    echo "STEER: the App may instead steer this marked item into turn ${STEER_TURN}; neither queue" >&2
+                    echo "       confirmation nor a vanished queue row proves delivery. Check it with the WAIT line." >&2
+                fi
                 if [[ -z "$INSPECT_ROLLOUT_PATH" ]]; then
                     echo "ROLLOUT-PATH: Supply the inspector's database-designated page with --rollout-path <path>." >&2
                 fi

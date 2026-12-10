@@ -2950,6 +2950,255 @@ export function correlateDispatch(parsed, dispatchId) {
   return correlator.finish(parsed);
 }
 
+// ---------------------------------------------------------------------------
+// Route (a) steer-aware delivery correlation (opt-in; codex_ipc_wait.mjs --steer-*).
+//
+// A `--steer-if-gpt` dispatch queues the exact marked text `[ipc-steer] <T> read "<task>" and
+// proceed`, where T was the open turn at send time. The App may steer that row into T, or T may end
+// first and the row then starts a turn of its own. This projection runs over the SAME shared
+// boundary machine and the same retained records as createDispatchCorrelator, and adds what the
+// ordinary correlator cannot tell: an original input from a queued steer, and a dispatch-bound
+// reply. It reimplements no start/terminal/id/supersession rule.
+//
+// Delivery modes (separate from completion):
+//   steered   exactly one logical user delivery of the exact marked text after the pre-enqueue byte
+//             boundary, inside T and after T's original input (two records of one input, sharing
+//             an item id, count once);
+//   queued    that one delivery is instead the first input of a new turn that started after the
+//             boundary (the ordinary queue fallback);
+//   not-seen  no delivery yet (the caller may refine it to uncertain with a retained Core receipt);
+//   unknown   attribution is insufficient or contradictory: T not open at the boundary (stale), the
+//             text before the boundary, more than one delivery, a delivery mid-turn in another turn,
+//             another occurrence of the dispatch's task file, or an owner-integrity failure.
+// Not proof of delivery: enqueue acceptance, an RPC success, a vanished queue row, a stray
+// occurrence of the task name, or an intermediate assistant line.
+//
+// Completion is reported for the delivery's own turn only: pending, aborted, superseded,
+// unavailable (integrity, intervening input, ambiguous finals), or complete with the selected
+// final answer after the matching input and its IPC-REPLY marker state (bound, missing, mismatch).
+// ---------------------------------------------------------------------------
+
+const STEER_OWNER_INTEGRITY_REASONS = new Set([
+  "rollout-thread-id-invalid",
+  "rollout-thread-id-mismatch",
+  "rollout-thread-id-missing",
+]);
+
+// The reply marker of a marked dispatch, the same rule for a final answer and a reply file, on
+// trimmed lines anywhere in the text: mismatch if any line is `IPC-REPLY <id>` naming another
+// dispatch; otherwise bound if any line is exactly `IPC-REPLY <dispatchId>`; otherwise missing.
+// The line need not be last, so a trailer the receiver must put after it (a memory-citation block,
+// a thread directive) does not unbind the reply.
+export function classifyReplyMarker(text, dispatchId) {
+  if (typeof text !== "string") return "missing";
+  const expected = `IPC-REPLY ${dispatchId}`;
+  const lines = text.split(/\r?\n/u).map((line) => line.trim());
+  if (lines.some((line) => {
+    const named = /^IPC-REPLY\s+(\S+)$/u.exec(line);
+    return named !== null && named[1] !== dispatchId;
+  })) return "mismatch";
+  return lines.includes(expected) ? "bound" : "missing";
+}
+
+export function correlateSteerDelivery(records, parserDiagnostics = [], request = {}) {
+  const expectedTurnId = typeof request.turnId === "string" ? request.turnId : null;
+  const text = typeof request.text === "string" ? request.text : null;
+  const boundaryOffset = request.boundaryOffset;
+  const basename = `${request.dispatchId}.task.md`;
+  const result = (mode, reason, extra = {}) => ({
+    mode,
+    reason,
+    expectedTurnId,
+    deliveryTurnId: null,
+    deliveryLine: null,
+    deliveryByteOffset: null,
+    deliveryCount: 0,
+    completion: null,
+    ...extra,
+  });
+  if (!expectedTurnId || !text || !Number.isSafeInteger(boundaryOffset) || boundaryOffset < 0) {
+    return result("unknown", "boundary-invalid");
+  }
+  const diagnostics = parserDiagnostics || [];
+  if (diagnostics.some((item) => item?.code === "schema-drift" &&
+      STEER_OWNER_INTEGRITY_REASONS.has(item.reason))) {
+    return result("unknown", "rollout-integrity");
+  }
+
+  const accumulator = createTurnBoundaryAccumulator();
+  const buckets = new Map();
+  const bucketFor = (sequence) => {
+    let bucket = buckets.get(sequence);
+    if (!bucket) {
+      bucket = {
+        sequence,
+        start: null,
+        users: [],
+        agents: [],
+        agentKeys: new Set(),
+        terminal: null,
+        parseErrors: [],
+        snapshot: null,
+      };
+      buckets.set(sequence, bucket);
+    }
+    return bucket;
+  };
+  for (const record of records || []) {
+    const { sequence, snapshots } = accumulator.push(record);
+    if (sequence !== null && sequence !== undefined) {
+      const bucket = bucketFor(sequence);
+      if (record.parseError) {
+        bucket.parseErrors.push(record);
+      } else if (record.envelopeType === "event_msg") {
+        if (record.payloadType === "task_started") {
+          if (!bucket.start) bucket.start = record;
+        } else if (record.payloadType === "user_message") {
+          bucket.users.push(record);
+        } else if (record.payloadType === "agent_message") {
+          const key = JSON.stringify([record.payloadType, record.itemType, record.role, record.phase, record.text]);
+          if (!bucket.agentKeys.has(key)) {
+            bucket.agentKeys.add(key);
+            bucket.agents.push(record);
+          }
+        } else if (record.payloadType === "task_complete" || record.payloadType === "turn_aborted") {
+          if (!bucket.terminal) bucket.terminal = record;
+        }
+      }
+    }
+    for (const snapshot of snapshots) bucketFor(snapshot.sequence).snapshot = snapshot;
+  }
+  for (const snapshot of accumulator.finish(diagnostics)) bucketFor(snapshot.sequence).snapshot = snapshot;
+  const ordered = [...buckets.values()].sort((left, right) => left.sequence - right.sequence);
+
+  // The boundary itself: T must be exactly one turn that started before it and was still open at it.
+  const turnBuckets = ordered.filter((bucket) => bucket.snapshot?.turnId === expectedTurnId);
+  if (turnBuckets.length !== 1) return result("unknown", "boundary-turn-not-found");
+  const turnBucket = turnBuckets[0];
+  if (!turnBucket.start || !Number.isSafeInteger(turnBucket.start.byteOffset) ||
+      turnBucket.start.byteOffset >= boundaryOffset) {
+    return result("unknown", "boundary-stale");
+  }
+  if (turnBucket.terminal && Number.isSafeInteger(turnBucket.terminal.byteOffset) &&
+      turnBucket.terminal.byteOffset < boundaryOffset) {
+    return result("unknown", "boundary-stale");
+  }
+
+  const matches = [];
+  for (const bucket of ordered) {
+    for (const user of bucket.users) {
+      if (user.text === text) {
+        matches.push({ record: user, bucket });
+      } else if (exactTaskBasename(user.text, basename)) {
+        return result("unknown", "foreign-dispatch-occurrence", { deliveryLine: user.line });
+      }
+    }
+  }
+  if (matches.some(({ record }) => !Number.isSafeInteger(record.byteOffset) ||
+      record.byteOffset < boundaryOffset)) {
+    return result("unknown", "text-before-boundary");
+  }
+  const logical = [];
+  for (const match of matches) {
+    if (logical.some((item) => item.bucket === match.bucket &&
+        sameLogicalUserDelivery(item.record, match.record))) {
+      continue;
+    }
+    logical.push(match);
+  }
+  if (logical.length === 0) return result("not-seen", "no-delivery");
+  if (logical.length > 1) {
+    return result("unknown", "duplicate-delivery", {
+      deliveryCount: logical.length,
+      deliveryLine: logical[1].record.line,
+    });
+  }
+
+  const [{ record: delivery, bucket }] = logical;
+  const snapshot = bucket.snapshot;
+  const located = {
+    deliveryTurnId: snapshot?.turnId || null,
+    deliveryLine: delivery.line,
+    deliveryByteOffset: delivery.byteOffset,
+    deliveryCount: 1,
+  };
+  let mode;
+  if (bucket === turnBucket) {
+    const original = bucket.users.some((user) => user.line < delivery.line && user.text !== text);
+    if (!original) return result("unknown", "original-input-missing", located);
+    mode = "steered";
+  } else if (
+    snapshot?.boundaryMode === "turn-id" &&
+    typeof snapshot.turnId === "string" &&
+    snapshot.turnId !== expectedTurnId &&
+    bucket.start &&
+    Number.isSafeInteger(bucket.start.byteOffset) &&
+    bucket.start.byteOffset >= boundaryOffset &&
+    bucket.users[0] === delivery
+  ) {
+    mode = "queued";
+  } else {
+    return result("unknown", "wrong-turn", located);
+  }
+
+  return result(mode, mode, { ...located, completion: steerCompletion(bucket, delivery, diagnostics, request) });
+}
+
+function steerCompletion(bucket, delivery, parserDiagnostics, request) {
+  const snapshot = bucket.snapshot;
+  const status = (value, reason, extra = {}) => ({
+    status: value,
+    reason,
+    terminalLine: snapshot?.terminalLine ?? null,
+    text: null,
+    replyMarker: null,
+    certifiable: false,
+    freshness: "settled",
+    ...extra,
+  });
+  if (!snapshot) return status("pending", "turn-open");
+  if (snapshot.superseded) return status("superseded", "turn-superseded");
+  if (snapshot.diagnostics.some((item) => BOUNDARY_ERROR_CODES.has(item.code))) {
+    return status("unavailable", "turn-boundary-error");
+  }
+  const windowStart = bucket.start ? bucket.start.line : delivery.line;
+  const inWindow = (line) => Number.isSafeInteger(line) && line > windowStart &&
+    (snapshot.terminalLine === null || line < snapshot.terminalLine);
+  if (bucket.parseErrors.some((item) => inWindow(item.line)) ||
+      (parserDiagnostics || []).some((item) =>
+        (item?.code === "schema-drift" || item?.code === "malformed-json") && inWindow(item.line))) {
+    return status("unavailable", "turn-schema-gap");
+  }
+  const intervening = bucket.users.find((user) => user.line > delivery.line &&
+    !sameLogicalUserDelivery(delivery, user));
+  if (intervening) return status("unavailable", "intervening-user-message");
+  if (snapshot.activity !== "closed" && snapshot.terminalType) return status("unavailable", "turn-ambiguous");
+  if (!snapshot.terminalType) return status("pending", "turn-open");
+  if (snapshot.terminalType === "turn_aborted") return status("aborted", "turn-aborted");
+
+  const agentMessages = bucket.agents.filter((item) => item.line > delivery.line &&
+    (snapshot.terminalLine === null || item.line < snapshot.terminalLine));
+  const decision = completionBodyDecision(agentMessages, bucket.terminal?.lastAgentMessage, {
+    requireTerminalCopy: true,
+  });
+  // An opaque record after the terminal leaves the latest state unknown, as in the ordinary path.
+  const opaqueSuffix = (parserDiagnostics || []).some((item) =>
+    (item?.code === "schema-drift" || item?.code === "malformed-json") &&
+    Number.isSafeInteger(item.line) && item.line > snapshot.terminalLine);
+  const freshness = opaqueSuffix ? "post-occurrence-schema-unknown" : "settled";
+  if (decision.status !== "ok") {
+    return status("complete", decision.status === "missing" ? "final-missing" : "final-ambiguous", {
+      freshness,
+    });
+  }
+  return status("complete", "turn-complete", {
+    text: decision.selected.text,
+    replyMarker: classifyReplyMarker(decision.selected.text, request.dispatchId),
+    certifiable: true,
+    freshness,
+  });
+}
+
 // A4 thread-activity projection (pure). Consumed in Phase 3; built here so both adapters remain
 // thin projections over the one boundary machine. Returns ONLY turnActivity.
 export function summarizeThreadActivity(boundarySnapshot, rolloutStatus) {

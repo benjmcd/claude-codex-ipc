@@ -314,6 +314,47 @@ prints one non-terminal `queued-not-started` diagnostic as soon as the item has 
 travels only in the `RESULT:` and `WAIT:` lines, because the envelope is create-once. Fallback:
 `--deliver manual`, then paste the printed pickup line.
 
+#### Steer opt-in (`--steer-if-gpt`)
+
+`--steer-if-gpt`, valid only with `--deliver queue` and off by default, lets the App steer a queued
+handoff into a GPT root thread's running turn instead of waiting for that turn to end. Without the
+flag no byte of the queue route changes. With it, a read-only gate (`scripts/codex_ipc_steer.mjs
+gate`) runs at send time and marks the queued line only when all of these are proven: an active
+root target; one unambiguous open turn T on the database-designated rollout page, read to a
+complete end; a latest trusted `turn_context` that belongs to T and names a `gpt-` model; a
+database provider of exactly `openai` (the page's `session_meta` only when the database has none);
+and a `gpt-` next-turn model in the database. Provider alone is not enough, because `openai` also
+serves `codex-auto-review` and Qwen rows. Anything unknown, contradictory or stale queues the
+unmarked line and envelope, with the unmarked `WAIT:` line, and prints
+`STEER: not-eligible -- reason=<token>` on stderr.
+
+An eligible dispatch queues exactly `[ipc-steer] <T> read "<task file>" and proceed` and prints
+`STEER: marked -- turn=<T>`. The marker is text only: it states intent and grants no authority.
+The App rechecks the turn, model and provider when it dispatches and is the only party that
+steers; an idle race leaves an ordinary queued turn. The task file adds a
+`## Steer delivery (ipc-steer)` section that asks the receiver to finish its current step first
+and to end its final message, and a reply file, with the line `IPC-REPLY <dispatchId>`. The queued
+text never carries that line. The `WAIT:` line adds the pre-enqueue boundary (`--steer-turn`,
+`--steer-text`, `--steer-offset`, `--steer-page-identity`), and the waiter reports one
+`steer-delivery` diagnostic:
+
+- `steered`: one delivery of the exact text inside T, after T's original input (two records of
+  one input, with one item id, count once).
+- `queued`: the text started a new turn after the boundary (the ordinary fallback).
+- `uncertain`: the queue store keeps Core's steer receipt for the item and T, and the rollout
+  shows no delivery yet.
+- `not-seen`: no delivery yet.
+- `unknown`: T was not open at the boundary, the text is in the wrong turn or appears twice, or
+  the task file is delivered some other way.
+
+Enqueue acceptance, a vanished queue row, a stray task name or an intermediate assistant line
+prove nothing. `done` also needs that turn completed, not aborted or superseded, with a final
+answer after the marked input, or a reply file, that carries the line `IPC-REPLY <dispatchId>`.
+The line may stand anywhere, so a trailer after it, such as a memory-citation block, still counts.
+A missing line gives `reply-missing` and a line naming another dispatch gives `unavailable`. After
+an unknown enqueue of a marked line, a `STEER-WAIT:` line replaces the plain waiter advice. Never
+re-queue, paste or reuse that dispatch id.
+
 #### Queue wake
 
 The waiter of a queue dispatch (`--queue-id` with a positive budget, as in the printed `WAIT:`
