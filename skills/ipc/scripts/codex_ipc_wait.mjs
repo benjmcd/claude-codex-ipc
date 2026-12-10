@@ -428,9 +428,9 @@ function readReplyMarker(filePath, dispatchId) {
 }
 
 // Completion is separate from delivery: done needs the delivery's own turn completed (not aborted
-// or superseded) and a reply bound to this dispatch by its last line, IPC-REPLY <dispatchId>. A
-// missing or mismatched line, a duplicate or an unknown attribution is never success, and nothing
-// here authorises a resend or a plain steer.
+// or superseded) and a reply bound to this dispatch by a line IPC-REPLY <dispatchId>, anywhere in
+// it (classifyReplyMarker). A missing or mismatched line, a duplicate or an unknown attribution is
+// never success, and nothing here authorises a resend or a plain steer.
 function resolveSteerCompletion(steer, options) {
   const diagnostics = [];
   if (steer.mode === "unknown") return { token: "unavailable", diagnostics };
@@ -961,7 +961,8 @@ Options:
                             (the handoff prints them): the pre-enqueue boundary. The waiter then
                             reports WAIT_DIAGNOSTIC steer-delivery (steered, queued, uncertain,
                             not-seen or unknown), and done also needs the delivery's own turn
-                            complete with a reply whose last line is IPC-REPLY <dispatch>.
+                            complete with a reply that carries the line IPC-REPLY <dispatch>
+                            (anywhere: a trailer may follow it).
 
 Environment:
   CODEX_IPC_ROLLOUT_PATH      same validation as --rollout-path; flag wins

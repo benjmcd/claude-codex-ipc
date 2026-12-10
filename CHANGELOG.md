@@ -13,8 +13,9 @@ All notable changes to this project will be documented in this file.
   `STEER: not-eligible -- reason=<token>`. A marked task file asks for a final line
   `IPC-REPLY <dispatchId>`, and the `WAIT:` line carries the pre-enqueue boundary. The waiter's new
   `--steer-*` options report a `steer-delivery` diagnostic (`steered`, `queued`, `uncertain`,
-  `not-seen` or `unknown`) and certify `done` only for the delivery's own completed turn with that
-  line. The App's dispatch-time steer is a separate App change.
+  `not-seen` or `unknown`) and certify `done` only for the delivery's own completed turn with a
+  reply that carries that line anywhere, so a trailer after it still counts. The App's
+  dispatch-time steer is a separate App change.
 - A queue dispatch's waiter now wakes a thread the App has not loaded. The App's queue service
   starts items only on loaded threads, so after an App start or an idle unload a queued item waited
   until someone opened the chat. With `--queue-id` and a positive budget (the printed `WAIT:` line),

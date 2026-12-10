@@ -349,8 +349,9 @@ text never carries that line. The `WAIT:` line adds the pre-enqueue boundary (`-
 
 Enqueue acceptance, a vanished queue row, a stray task name or an intermediate assistant line
 prove nothing. `done` also needs that turn completed, not aborted or superseded, with a final
-answer after the marked input, or a reply file, whose last line is `IPC-REPLY <dispatchId>`. A
-missing line gives `reply-missing` and a line naming another dispatch gives `unavailable`. After
+answer after the marked input, or a reply file, that carries the line `IPC-REPLY <dispatchId>`.
+The line may stand anywhere, so a trailer after it, such as a memory-citation block, still counts.
+A missing line gives `reply-missing` and a line naming another dispatch gives `unavailable`. After
 an unknown enqueue of a marked line, a `STEER-WAIT:` line replaces the plain waiter advice. Never
 re-queue, paste or reuse that dispatch id.
 

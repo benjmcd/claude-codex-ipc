@@ -2984,14 +2984,20 @@ const STEER_OWNER_INTEGRITY_REASONS = new Set([
   "rollout-thread-id-missing",
 ]);
 
-// The reply marker of a marked dispatch: the last non-empty line must be exactly
-// `IPC-REPLY <dispatchId>`. Any IPC-REPLY line naming another dispatch is a mismatch.
+// The reply marker of a marked dispatch, the same rule for a final answer and a reply file, on
+// trimmed lines anywhere in the text: mismatch if any line is `IPC-REPLY <id>` naming another
+// dispatch; otherwise bound if any line is exactly `IPC-REPLY <dispatchId>`; otherwise missing.
+// The line need not be last, so a trailer the receiver must put after it (a memory-citation block,
+// a thread directive) does not unbind the reply.
 export function classifyReplyMarker(text, dispatchId) {
   if (typeof text !== "string") return "missing";
   const expected = `IPC-REPLY ${dispatchId}`;
-  const lines = text.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.length > 0);
-  if (lines.some((line) => /^IPC-REPLY\s+\S+$/u.test(line) && line !== expected)) return "mismatch";
-  return lines.at(-1) === expected ? "bound" : "missing";
+  const lines = text.split(/\r?\n/u).map((line) => line.trim());
+  if (lines.some((line) => {
+    const named = /^IPC-REPLY\s+(\S+)$/u.exec(line);
+    return named !== null && named[1] !== dispatchId;
+  })) return "mismatch";
+  return lines.includes(expected) ? "bound" : "missing";
 }
 
 export function correlateSteerDelivery(records, parserDiagnostics = [], request = {}) {

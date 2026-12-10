@@ -56,8 +56,8 @@ export function parseSteerMarkedText(text) {
   return { turnId: match[1], taskPath: match[2] };
 }
 
-// The line a marked dispatch's reply ends with. The task file asks for it; the queued text never
-// carries it.
+// The line a marked dispatch's reply carries. The task file asks for it as the last line, the
+// waiter accepts it on any line (classifyReplyMarker), and the queued text never carries it.
 export function replyMarkerLine(dispatchId) {
   return `IPC-REPLY ${dispatchId}`;
 }

@@ -43,7 +43,7 @@ const {
   parseWaitArgs,
   waitForCompletion,
 } = api;
-const { assessRolloutPageSupersession, readRolloutFile } = await import(
+const { assessRolloutPageSupersession, classifyReplyMarker, readRolloutFile } = await import(
   pathToFileURL(path.join(path.dirname(waitPath), "codex_ipc_rollout_reader.mjs"))
 );
 
@@ -2878,6 +2878,54 @@ await test("steer: a bound reply file completes the steered turn; an unbound one
   writeReply(replyPath, "body\nIPC-REPLY 9100000000-2-abcdef0123456789\n");
   const mismatched = await waitForCompletion(steerOptions(fixture, replyPath));
   assert.equal(mismatched.token, "unavailable");
+});
+
+// Trailers shaped after the ones Codex Desktop asks a receiver to put last (a memory-citation
+// block, a directive on its own line): the bound line need not be the last line.
+const citationTrailer = "<oai-mem-citation>\nmemory: an example note\n</oai-mem-citation>";
+const directiveTrailer = "::example-directive{name=\"trailer\"}";
+
+await test("steer: the reply marker binds on any trimmed line; another dispatch's line anywhere is a mismatch", () => {
+  const otherLine = "IPC-REPLY 9100000000-2-abcdef0123456789";
+  for (const bound of [`body\n${replyLine}`, `body\n${replyLine}\n\n${citationTrailer}\n`,
+    `${replyLine}\nbody after`, `body\r\n  ${replyLine}\t\r\n${directiveTrailer}`]) {
+    assert.equal(classifyReplyMarker(bound, dispatch), "bound", JSON.stringify(bound));
+  }
+  for (const mismatch of [`body\n${otherLine}`, `body\n${replyLine}\n${otherLine}`,
+    `${otherLine}\nbody\n${replyLine}\n${citationTrailer}`]) {
+    assert.equal(classifyReplyMarker(mismatch, dispatch), "mismatch", JSON.stringify(mismatch));
+  }
+  for (const missing of ["body only", `body mentions ${replyLine} inline`, `body\n${citationTrailer}`,
+    `IPC-REPLY\t${dispatch}`, "", null]) {
+    assert.equal(classifyReplyMarker(missing, dispatch), "missing", JSON.stringify(missing));
+  }
+});
+
+await test("steer: a bound final answer followed by a citation block is steered and done", async () => {
+  const fixture = writeSteerCase("steer-final-then-trailer", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, `both tasks are done\n${replyLine}\n\n${citationTrailer}`),
+  ]);
+  const result = await waitForCompletion(steerOptions(fixture));
+  assert.equal(steerDelivery(result).mode, "steered");
+  assert.equal(result.token, "done");
+  assert.equal(result.replySource, "rollout-fallback");
+  assert.ok(result.diagnostics.some((item) => item.code === "steer-reply-marker" &&
+    item.source === "final-message" && item.status === "bound"));
+});
+
+await test("steer: a bound reply file followed by a trailer is done", async () => {
+  const fixture = writeSteerCase("steer-reply-file-then-trailer", steerOpenPrefix(), [
+    event("user_message", steerTurn, { message: steerText }),
+    ...finalAnswer(steerTurn, "see the reply file"),
+  ]);
+  const replyPath = writeReply(path.join(fixture.root, "transport", `${dispatch}.reply.md`),
+    `the reply body\n${replyLine}\n${directiveTrailer}\n\n${citationTrailer}\n`);
+  const result = await waitForCompletion(steerOptions(fixture, replyPath));
+  assert.equal(result.token, "done");
+  assert.equal(result.replySource, "reply-file");
+  assert.ok(result.diagnostics.some((item) => item.code === "steer-reply-marker" &&
+    item.source === "reply-file" && item.status === "bound"));
 });
 
 await test("steer: T ending first, the marked text starting a new turn is the queued fallback", async () => {
