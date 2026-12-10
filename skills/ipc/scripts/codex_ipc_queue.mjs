@@ -252,6 +252,50 @@ export async function readQueuedItem({ dbPath, queueId }, env = process.env) {
   }
 }
 
+// Read-only lookup of one Core queued-steer receipt (the queue store's queued_steer_receipts table):
+// the row Core keeps from steer admission until the steered input is appended. It is read only by
+// the steer-aware waiter (--steer-*), to call a delivery it cannot yet see in the rollout uncertain;
+// a receipt is never proof of delivery. A store without the table is unavailable, never absent.
+export async function readQueuedSteerReceipt({ dbPath, queueId }, env = process.env) {
+  if (Object.hasOwn(env, "CODEX_IPC_SQLITE_READER")) {
+    return { status: "unavailable", reason: "sqlite-reader-selected" };
+  }
+  if (typeof queueId !== "string" || !UUID_RE.test(queueId)) {
+    return { status: "unavailable", reason: "invalid-queue-id" };
+  }
+  if (!regularFile(dbPath)) return { status: "unavailable", reason: "queue-store-absent" };
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await loadSqlite());
+  } catch {
+    return { status: "unavailable", reason: "node-sqlite-unavailable" };
+  }
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const table = db
+      .prepare("select name from sqlite_master where type = 'table' and name = 'queued_steer_receipts'")
+      .get();
+    if (!table) return { status: "unavailable", reason: "receipt-table-absent" };
+    const row = db
+      .prepare("select id, thread_id, expected_turn_id from queued_steer_receipts where id = ?")
+      .get(queueId.toLowerCase());
+    if (!row) return { status: "absent" };
+    return {
+      status: "present",
+      queueId: String(row.id),
+      threadId: String(row.thread_id).toLowerCase(),
+      expectedTurnId: String(row.expected_turn_id),
+    };
+  } catch (error) {
+    return { status: "unavailable", reason: "queue-store-read-failed", message: error.message };
+  } finally {
+    if (db) {
+      try { db.close(); } catch { /* read-only handle; nothing to flush */ }
+    }
+  }
+}
+
 export function defaultQueueDbPath() {
   return path.join(os.homedir(), ".codex", QUEUE_STORE_FILE);
 }

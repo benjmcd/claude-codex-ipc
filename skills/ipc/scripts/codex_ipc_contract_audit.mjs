@@ -34,6 +34,7 @@ const REQUIRED_FILES = [
   "scripts/codex_ipc_rollout_reader.mjs",
   "scripts/codex_ipc_session_inspect.mjs",
   "scripts/codex_ipc_snapshot.mjs",
+  "scripts/codex_ipc_steer.mjs",
   "scripts/codex_ipc_thread_locator.mjs",
   "scripts/codex_ipc_wait.mjs",
   "scripts/codex_ipc_write_proof.mjs",
@@ -1384,6 +1385,48 @@ function main() {
           contains("SKILL.md", "`wake-no-effect`"),
       },
     ], "Static evidence backed by tests/test_queue_wake.sh, which runs the real helper under -DryRun with injected snapshots, integrity and launch results, and by the waiter's injected-runner tests. The App's forwarding of the wake URL is proven only by live acceptance on a scratch thread."),
+    check("REQ-029", "The --steer-if-gpt opt-in marks a queued line only for a proven GPT open turn, changes nothing without the flag, and its waiter never calls an unbound or unattributed steer done.", [
+      {
+        label: "the wrapper keeps the default route: off by default, queue only, envelope first, the unmarked pickup line",
+        file: "scripts/handoff_to_codex.sh",
+        ok:
+          contains("scripts/handoff_to_codex.sh", "STEER_IF_GPT=0\nSTEER_MARKED=0") &&
+          contains("scripts/handoff_to_codex.sh", 'echo "ERROR: --steer-if-gpt requires --deliver queue." >&2') &&
+          contains("scripts/handoff_to_codex.sh",
+            'if [[ "$STEER_IF_GPT" -eq 0 ]]; then\n        printf \'%s\\n\' "$PAYLOAD" | atomic_write "$OUTBOUND_MSYS"') &&
+          contains("scripts/handoff_to_codex.sh", 'QUEUE_MESSAGE="read \\"${OUTBOUND}\\" and proceed"') &&
+          contains("scripts/handoff_to_codex.sh", 'STEER_TEXT="[ipc-steer] ${STEER_TURN} read \\"${OUTBOUND}\\" and proceed"'),
+      },
+      {
+        label: "the gate needs a gpt- model for the running turn and the next turn, and exactly the openai provider, and writes nothing",
+        file: "scripts/codex_ipc_steer.mjs",
+        ok:
+          contains("scripts/codex_ipc_steer.mjs", 'return value.startsWith("gpt-") ? "gpt" : "other";') &&
+          contains("scripts/codex_ipc_steer.mjs", 'if (dbProvider !== null && dbProvider !== "openai") return refuse("provider-not-openai");') &&
+          contains("scripts/codex_ipc_steer.mjs", 'if (raw.modelClass !== "gpt") {') &&
+          contains("scripts/codex_ipc_steer.mjs", 'if (nextModel !== "gpt") return refuse(') &&
+          matchCount("scripts/codex_ipc_steer.mjs", /writeFileSync|appendFileSync|writeSync|child_process|node:net/g) === 0,
+      },
+      {
+        label: "the steer-aware waiter keeps delivery and completion apart and binds done to IPC-REPLY <dispatchId>",
+        file: "scripts/codex_ipc_wait.mjs",
+        ok:
+          contains("scripts/codex_ipc_wait.mjs", 'if (steer.mode === "unknown") return { token: "unavailable", diagnostics };') &&
+          contains("scripts/codex_ipc_wait.mjs", 'if (options.acceptRolloutFallback && completion.certifiable && marker === "bound") {') &&
+          contains("scripts/codex_ipc_wait.mjs", 'if (marker === "bound") return { token: "done", replySource: "reply-file", diagnostics };') &&
+          contains("scripts/codex_ipc_rollout_reader.mjs", 'return result("unknown", "duplicate-delivery", {') &&
+          matchCount("scripts/codex_ipc_wait.mjs", /node:sqlite/g) === 0,
+      },
+      {
+        label: "SKILL.md documents the opt-in, its gate, the marker, the reply line and the delivery modes",
+        file: "SKILL.md",
+        ok:
+          contains("SKILL.md", "#### Steer opt-in (`--steer-if-gpt`)") &&
+          contains("SKILL.md", "`[ipc-steer] <T> read \"<task file>\" and proceed`") &&
+          contains("SKILL.md", "`IPC-REPLY <dispatchId>`") &&
+          contains("SKILL.md", "`steer-delivery`"),
+      },
+    ], "Static evidence backed by tests/test_router_contract.sh (the real gate on fixture pages, every refusal and the non-GPT path) and tests/test_ipc_wait.sh (steer-aware waiter fixtures). The App's dispatch-time steer and Core's queue mark are proven only by the App build's own qualification and live acceptance."),
   ];
 
   const ok = Object.values(files).every((item) => item.ok) &&
